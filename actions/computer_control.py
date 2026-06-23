@@ -184,14 +184,33 @@ def _click(x=None, y=None, button: str = "left", clicks: int = 1) -> str:
 
 def _hotkey(*keys) -> str:
     _require_pyautogui()
+    keys = _normalize_hotkey_keys(keys)
     pyautogui.hotkey(*keys)
     return f"Hotkey: {'+'.join(keys)}"
-
-
 def _press(key: str) -> str:
     _require_pyautogui()
     pyautogui.press(key)
     return f"Pressed: {key}"
+
+
+def _normalize_hotkey_keys(keys) -> list[str]:
+    normalized = [str(k).strip().lower() for k in keys if str(k).strip()]
+    if _get_os() != "mac":
+        return normalized
+
+    # Users and models often say ctrl+c/ctrl+l out of habit. On macOS these
+    # app shortcuts are normally Command-based.
+    if normalized and normalized[0] in {"ctrl", "control", "cmd", "command"}:
+        normalized[0] = "command"
+
+    aliases = {
+        "option": "alt",
+        "return": "enter",
+        "esc": "escape",
+        "plus": "equal",
+        "+": "equal",
+    }
+    return [aliases.get(k, k) for k in normalized]
 
 
 def _scroll(direction: str = "down", amount: int = 3) -> str:

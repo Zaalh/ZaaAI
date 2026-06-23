@@ -10,6 +10,7 @@ import subprocess
 import threading
 from pathlib import Path
 from typing import Optional
+from urllib.parse import quote_plus
 
 from playwright.async_api import (
     async_playwright,
@@ -19,6 +20,7 @@ from playwright.async_api import (
     TimeoutError as PlaywrightTimeout,
 )
 _OS = platform.system()   # "Windows" | "Darwin" | "Linux"
+JARVIS_CHROME_PROFILE = Path.home() / ".jarvis_chrome_profile"
 
 def _normalize_url(url: str) -> str:
     """
@@ -35,6 +37,223 @@ def _normalize_url(url: str) -> str:
     if "." not in url:
         url = url + ".com"
     return "https://" + url
+
+
+def _as_bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+def _explicit_false(value) -> bool:
+    if isinstance(value, bool):
+        return not value
+    if value is None:
+        return False
+    return str(value).strip().lower() in {"0", "false", "no", "n", "off"}
+
+
+def _applescript_string(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _chrome_current_window_url(url: str, new_tab: bool = False) -> str:
+    """
+    Open a URL in the user's frontmost Google Chrome window on macOS.
+    This intentionally uses Chrome itself instead of the Playwright-controlled session.
+    """
+    if _OS != "Darwin":
+        return "Current-window Chrome control is only available on macOS."
+
+    url = _normalize_url(url)
+    url_lit = _applescript_string(url)
+
+    if new_tab:
+        script = f'''
+tell application "Google Chrome"
+    activate
+    if (count of windows) = 0 then
+        make new window
+    end if
+    tell front window to make new tab with properties {{URL:{url_lit}}}
+end tell
+'''
+    else:
+        script = f'''
+tell application "Google Chrome"
+    activate
+    if (count of windows) = 0 then
+        make new window
+    end if
+    set URL of active tab of front window to {url_lit}
+end tell
+'''
+
+    try:
+        subprocess.run(["osascript", "-e", script], check=True, capture_output=True, text=True, timeout=10)
+        return f"Opened in current Chrome window: {url}"
+    except Exception as e:
+        return f"Could not open in current Chrome window: {e}"
+
+
+def _chrome_current_window_get_url() -> str:
+    if _OS != "Darwin":
+        return "Current-window Chrome control is only available on macOS."
+    script = '''
+tell application "Google Chrome"
+    if (count of windows) = 0 then return ""
+    return URL of active tab of front window
+end tell
+'''
+    try:
+        result = subprocess.run(
+            ["osascript", "-e", script],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return result.stdout.strip()
+    except Exception as e:
+        return f"Could not get current Chrome URL: {e}"
+
+
+def _chrome_current_window_known_click(description: str) -> str | None:
+    """
+    Route common site navigation targets that are icon-only or unreliable for
+    screenshot matching in the user's normal Chrome window.
+    """
+    desc = (description or "").strip().lower()
+    if not desc:
+        return None
+
+    current_url = _chrome_current_window_get_url()
+    current_url_l = current_url.lower()
+    x_hosts = ("https://x.com/", "https://twitter.com/")
+    on_x = any(current_url_l.startswith(host) for host in x_hosts)
+    if on_x:
+        x_sections: dict[str, tuple[str, ...]] = {
+            "https://x.com/notifications": (
+                "notificaties", "notificatie", "meldingen", "melding",
+                "notifications", "notification",
+            ),
+            "https://x.com/messages": (
+                "berichten", "bericht", "dm", "directe berichten",
+                "messages", "message", "direct messages",
+            ),
+            "https://x.com/home": ("home", "startpagina", "tijdlijn", "timeline"),
+            "https://x.com/explore": ("verkennen", "ontdekken", "explore", "search", "zoeken"),
+            "https://x.com/i/bookmarks": (
+                "bladwijzers", "opgeslagen", "bookmarks", "saved",
+            ),
+        }
+        for target, names in x_sections.items():
+            if desc in names:
+                return _chrome_current_window_url(target)
+
+    return None
+
+
+def _focus_chrome() -> None:
+    if _OS == "Darwin":
+        subprocess.run(
+            ["osascript", "-e", 'tell application "Google Chrome" to activate'],
+            capture_output=True,
+            timeout=5,
+        )
+
+
+def _chrome_visible_action(params: dict) -> str:
+    """
+    Best-effort control for the user's current visible Chrome window.
+    This avoids starting a Playwright Chrome session for ordinary voice commands.
+    """
+    action = params.get("action", "").lower().strip()
+    try:
+        _focus_chrome()
+        import pyautogui
+        pyautogui.PAUSE = 0.05
+        time_key = 0.15
+
+        if action == "get_url":
+            return _chrome_current_window_get_url()
+
+        if action == "back":
+            pyautogui.hotkey("command", "left")
+            return "Chrome back."
+
+        if action == "forward":
+            pyautogui.hotkey("command", "right")
+            return "Chrome forward."
+
+        if action == "reload":
+            pyautogui.hotkey("command", "r")
+            return "Chrome reloaded."
+
+        if action == "press":
+            pyautogui.press(params.get("key", "enter"))
+            return f"Pressed in Chrome: {params.get('key', 'enter')}"
+
+        if action == "scroll":
+            direction = params.get("direction", "down")
+            amount = int(params.get("amount", 500))
+            clicks = max(1, min(20, amount // 120 if amount > 20 else amount))
+            pyautogui.scroll(clicks if direction == "up" else -clicks)
+            return f"Scrolled Chrome {direction}."
+
+        if action in {"type", "smart_type"}:
+            text = params.get("text", "")
+            if not text:
+                return "No text provided for Chrome typing."
+            if params.get("clear_first", action == "smart_type"):
+                pyautogui.hotkey("command", "a")
+                pyautogui.press("delete")
+            try:
+                import pyperclip
+                pyperclip.copy(text)
+                pyautogui.hotkey("command", "v")
+            except Exception:
+                pyautogui.typewrite(text, interval=0.03)
+            return "Typed in Chrome."
+
+        if action in {"click", "smart_click"}:
+            x = params.get("x")
+            y = params.get("y")
+            if x is not None and y is not None:
+                pyautogui.click(int(x), int(y))
+                return f"Clicked Chrome at ({x}, {y})."
+            description = params.get("description") or params.get("text")
+            if description:
+                routed = _chrome_current_window_known_click(description)
+                if routed:
+                    return routed
+                from actions.computer_control import computer_control
+                return computer_control({
+                    "action": "screen_click",
+                    "description": description,
+                })
+            pyautogui.click()
+            return "Clicked Chrome at current cursor."
+
+        if action == "screenshot":
+            from actions.computer_control import computer_control
+            return computer_control({
+                "action": "screenshot",
+                "path": params.get("path"),
+            })
+
+        return (
+            "Use computer_control or computer_settings for this visible Chrome action."
+        )
+    except Exception as e:
+        return f"Current Chrome action failed: {e}"
+
+
+def _jarvis_chrome_profile_dir() -> str:
+    JARVIS_CHROME_PROFILE.mkdir(parents=True, exist_ok=True)
+    return str(JARVIS_CHROME_PROFILE)
 
 
 def _user_agent() -> str:
@@ -216,6 +435,7 @@ def _find_exe_windows(prog_name: str) -> Optional[str]:
 _BROWSER_SPECS: dict[str, dict] = {
     "Windows": {
         "chrome":   {"engine": "chromium", "channel": "chrome",  "bins": []},
+        "jarvis_chrome": {"engine": "chromium", "channel": "chrome",  "bins": []},
         "edge":     {"engine": "chromium", "channel": "msedge",  "bins": []},
         "firefox":  {"engine": "firefox",  "channel": None,      "bins": ["firefox.exe"]},
         "opera":    {"engine": "chromium", "channel": None,      "bins": ["opera.exe"],  "special": "opera_windows"},
@@ -226,6 +446,7 @@ _BROWSER_SPECS: dict[str, dict] = {
     },
     "Darwin": {
         "chrome":   {"engine": "chromium", "channel": "chrome",  "bins": []},
+        "jarvis_chrome": {"engine": "chromium", "channel": "chrome",  "bins": []},
         "edge":     {"engine": "chromium", "channel": "msedge",  "bins": ["microsoft-edge"]},
         "firefox":  {"engine": "firefox",  "channel": None,      "bins": ["firefox"]},
         "opera":    {"engine": "chromium", "channel": None,      "bins": ["opera"]},
@@ -236,6 +457,8 @@ _BROWSER_SPECS: dict[str, dict] = {
     },
     "Linux": {
         "chrome":   {"engine": "chromium", "channel": None,
+                     "bins": ["google-chrome", "google-chrome-stable", "chromium-browser", "chromium"]},
+        "jarvis_chrome": {"engine": "chromium", "channel": None,
                      "bins": ["google-chrome", "google-chrome-stable", "chromium-browser", "chromium"]},
         "edge":     {"engine": "chromium", "channel": None,
                      "bins": ["microsoft-edge", "microsoft-edge-stable"]},
@@ -251,6 +474,11 @@ _BROWSER_SPECS: dict[str, dict] = {
 _ALIASES: dict[str, str] = {
     "google chrome":   "chrome",
     "google-chrome":   "chrome",
+    "jarvis":          "jarvis_chrome",
+    "jarvis browser":  "jarvis_chrome",
+    "jarvis chrome":   "jarvis_chrome",
+    "jarvis profiel":  "jarvis_chrome",
+    "jarvis profile":  "jarvis_chrome",
     "microsoft edge":  "edge",
     "ms edge":         "edge",
     "msedge":          "edge",
@@ -260,8 +488,19 @@ _ALIASES: dict[str, str] = {
 }
 
 
+def _browser_key(name: str | None) -> str | None:
+    if not name:
+        return None
+    name = name.lower().strip()
+    return _ALIASES.get(name, name)
+
+
+def _is_chrome_name(name: str | None) -> bool:
+    return _browser_key(name) == "chrome"
+
+
 def _resolve_browser(name: str) -> dict | None:
-    name   = _ALIASES.get(name.lower().strip(), name.lower().strip())
+    name   = _browser_key(name)
     os_map = _BROWSER_SPECS.get(_OS, {})
     spec   = os_map.get(name)
     if spec is None:
@@ -464,7 +703,10 @@ class _BrowserSession:
             print(f"[Browser] ✅ Safari launched")
             return
 
-        profile = _real_profile_dir(self.browser_name)
+        if self.browser_name == "jarvis_chrome":
+            profile = _jarvis_chrome_profile_dir()
+        else:
+            profile = _real_profile_dir(self.browser_name)
 
         kwargs = {
             "headless":    False,
@@ -477,6 +719,7 @@ class _BrowserSession:
                 "--no-first-run",
                 "--disable-default-apps",
                 "--no-default-browser-check",
+                "--disable-features=Translate",
             ],
         }
 
@@ -810,11 +1053,38 @@ def browser_control(
     params  = parameters or {}
     action  = params.get("action", "").lower().strip()
     browser = params.get("browser", "").lower().strip() or None
+    browser_key = _browser_key(browser)
+    current_window_value = params.get("current_window", params.get("use_current_window"))
+    use_current_window = _as_bool(current_window_value)
+    if _OS == "Darwin" and browser_key == "jarvis_chrome":
+        browser_key = "chrome"
+        browser = "chrome"
+    chrome_navigation = (
+        _OS == "Darwin"
+        and (browser_key in (None, "chrome"))
+        and action in {"go_to", "search", "new_tab"}
+    )
+    chrome_visible_actions = {
+        "click", "smart_click", "type", "smart_type", "scroll", "press",
+        "back", "forward", "reload", "get_url", "screenshot",
+    }
+    chrome_action_without_browser = _OS == "Darwin" and browser_key is None
+    chrome_action = _OS == "Darwin" and (browser_key == "chrome" or chrome_action_without_browser)
+    if chrome_navigation and current_window_value is None:
+        use_current_window = True
+    if chrome_navigation and _explicit_false(current_window_value):
+        use_current_window = False
     result  = "Unknown action."
 
     if action == "switch":
         target = browser or params.get("target", "").lower().strip()
-        result = _registry.switch(target) if target else "Please specify a browser."
+        if _OS == "Darwin" and _browser_key(target) == "jarvis_chrome":
+            target = "chrome"
+        if _OS == "Darwin" and _is_chrome_name(target):
+            _registry._active_browser = "chrome"
+            result = "Active browser -> chrome (current Chrome window)."
+        else:
+            result = _registry.switch(target) if target else "Please specify a browser."
         _log(player, result)
         return result
 
@@ -825,6 +1095,42 @@ def browser_control(
 
     if action == "close_all":
         result = _registry.close_all()
+        _log(player, result)
+        return result
+
+    if (
+        use_current_window
+        and chrome_navigation
+    ):
+        if action == "search":
+            query = params.get("query", "")
+            engine = params.get("engine", "google").lower()
+            engines = {
+                "google":     "https://www.google.com/search?q=",
+                "bing":       "https://www.bing.com/search?q=",
+                "duckduckgo": "https://duckduckgo.com/?q=",
+                "yandex":     "https://yandex.com/search/?text=",
+            }
+            base = engines.get(engine, engines["google"])
+            result = _chrome_current_window_url(base + quote_plus(query), new_tab=False)
+        else:
+            result = _chrome_current_window_url(
+                params.get("url", ""),
+                new_tab=(action == "new_tab"),
+            )
+        _log(player, result)
+        return result
+
+    if chrome_action and action in chrome_visible_actions:
+        result = _chrome_visible_action(params)
+        _log(player, result)
+        return result
+
+    if chrome_action and not _explicit_false(current_window_value):
+        result = (
+            "Chrome is configured to use the current user window. "
+            "Use computer_control or computer_settings for visible-page keyboard/mouse actions."
+        )
         _log(player, result)
         return result
 

@@ -76,8 +76,9 @@ TOOL_DECLARATIONS = [
         "name": "open_app",
         "description": (
             "Opens any application on the computer. "
-            "Use this whenever the user asks to open, launch, or start any app, "
-            "website, or program. Always call this tool — never just say you opened it."
+            "Use this whenever the user asks to open, launch, or start an installed app or program. "
+            "Do not use this for websites, URLs, domains, searches, or browser navigation; use browser_control instead. "
+            "Always call this tool for installed apps — never just say you opened it."
         ),
         "parameters": {
             "type": "OBJECT",
@@ -183,7 +184,8 @@ TOOL_DECLARATIONS = [
             "Controls the computer: volume, brightness, window management, keyboard shortcuts, "
             "typing text on screen, closing apps, fullscreen, dark mode, WiFi, restart, shutdown, "
             "scrolling, tab management, zoom, screenshots, lock screen, refresh/reload page. "
-            "Use for ANY single computer control command."
+            "Use for ANY single simple OS/browser keyboard command such as scroll, reload, tab switching, "
+            "zoom, close, fullscreen, and other current-window actions."
         ),
         "parameters": {
             "type": "OBJECT",
@@ -199,15 +201,22 @@ TOOL_DECLARATIONS = [
         "name": "browser_control",
         "description": (
             "Controls any web browser. Use for: opening websites, searching the web, "
-            "clicking elements, filling forms, scrolling, screenshots, navigation, any web-based task. "
+            "navigation, URL changes, searches, and new tabs. "
             "Always pass the 'browser' parameter when the user specifies a browser (e.g. 'open in Edge', "
-            "'use Firefox', 'open Chrome'). Multiple browsers can run simultaneously."
+            "'use Firefox', 'open Chrome'). The user prefers their own normal Chrome profile; use normal Chrome "
+            "for current-window URL/search/new_tab. Do not use browser='jarvis_chrome'. "
+            "Multiple browsers can run simultaneously. "
+            "On macOS, Chrome go_to/search/new_tab use the user's frontmost existing Chrome window by default. "
+            "For the user's current Chrome window, browser_control can also handle visible actions such as "
+            "scroll, press, type, click, back, forward, reload, get_url, and screenshot without opening a separate Chrome. "
+            "For complex visible element targeting, computer_control screen_click is used internally. "
+            "Set current_window=false only when a Playwright-controlled non-current browser session is required."
         ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "action":      {"type": "STRING", "description": "go_to | search | click | type | scroll | fill_form | smart_click | smart_type | get_text | get_url | press | new_tab | close_tab | screenshot | back | forward | reload | switch | list_browsers | close | close_all"},
-                "browser":     {"type": "STRING", "description": "Target browser: chrome | edge | firefox | opera | operagx | brave | vivaldi | safari. Omit to use the currently active browser."},
+                "browser":     {"type": "STRING", "description": "Target browser: chrome | edge | firefox | opera | operagx | brave | vivaldi | safari. Use chrome/current window by default for the user's own profile. Do not use jarvis_chrome. Omit to use the currently active browser."},
                 "url":         {"type": "STRING", "description": "URL for go_to / new_tab action"},
                 "query":       {"type": "STRING", "description": "Search query for search action"},
                 "engine":      {"type": "STRING", "description": "Search engine: google | bing | duckduckgo | yandex (default: google)"},
@@ -220,6 +229,7 @@ TOOL_DECLARATIONS = [
                 "path":        {"type": "STRING", "description": "Save path for screenshot"},
                 "incognito":   {"type": "BOOLEAN", "description": "Open in private/incognito mode"},
                 "clear_first": {"type": "BOOLEAN", "description": "Clear field before typing (default: true)"},
+                "current_window": {"type": "BOOLEAN", "description": "macOS Chrome only: for go_to/search/new_tab, use the user's frontmost existing Chrome window. Defaults to true for Chrome navigation; set false for a Playwright-controlled Chrome session."},
             },
             "required": ["action"]
         }
@@ -291,7 +301,12 @@ TOOL_DECLARATIONS = [
     },
     {
         "name": "computer_control",
-        "description": "Direct computer control: type, click, hotkeys, scroll, move mouse, screenshots, find elements on screen.",
+        "description": (
+            "Direct computer control for the current visible app/window: type, click, hotkeys, scroll, "
+            "move mouse, screenshots, find elements on screen, and click visible elements by description. "
+            "Use this for current Chrome page elements, buttons, fields, menus, tabs, and any user request "
+            "that says click/type/select on what is visible."
+        ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -299,7 +314,7 @@ TOOL_DECLARATIONS = [
                 "text":        {"type": "STRING", "description": "Text to type or paste"},
                 "x":           {"type": "INTEGER", "description": "X coordinate"},
                 "y":           {"type": "INTEGER", "description": "Y coordinate"},
-                "keys":        {"type": "STRING", "description": "Key combination e.g. 'ctrl+c'"},
+                "keys":        {"type": "STRING", "description": "Key combination e.g. 'ctrl+c'. On macOS prefer 'command+c', 'command+l', 'command+t', etc."},
                 "key":         {"type": "STRING", "description": "Single key e.g. 'enter'"},
                 "direction":   {"type": "STRING", "description": "up | down | left | right"},
                 "amount":      {"type": "INTEGER", "description": "Scroll amount (default: 3)"},

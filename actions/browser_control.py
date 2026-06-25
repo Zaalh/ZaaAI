@@ -767,14 +767,15 @@ class _BrowserSession:
                     except Exception:
                         pass
                     await asyncio.sleep(0.2)
+                    # True full screen (covers the menu bar too). Instance-targeted
+                    # via CDP, so it never hits the user's own Chrome window.
                     await cdp.send("Browser.setWindowBounds", {
-                        "windowId": wid, "bounds": {"windowState": "maximized"}})
+                        "windowId": wid, "bounds": {"windowState": "fullscreen"}})
                 except Exception:
                     pass
-                # NOTE: no AppleScript "zoom" here — with the user's own Chrome
-                # also running, 'front window of "Google Chrome"' is ambiguous and
-                # may target the wrong instance. CDP above targets exactly this
-                # Playwright window.
+                # NOTE: no AppleScript here — with the user's own Chrome also
+                # running, 'front window of "Google Chrome"' is ambiguous and may
+                # target the wrong instance. CDP above targets exactly this window.
                 # Diagnostic: record the actual resulting window size so we can
                 # tell what the running app produces (vs an isolated test).
                 try:

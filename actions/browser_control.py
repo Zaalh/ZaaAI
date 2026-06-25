@@ -253,7 +253,56 @@ def _chrome_visible_action(params: dict) -> str:
 
 def _jarvis_chrome_profile_dir() -> str:
     JARVIS_CHROME_PROFILE.mkdir(parents=True, exist_ok=True)
+    # "Continue where you left off" so logins / session cookies survive restarts
+    # of the Jarvis-controlled Chrome (persistent cookies survive regardless).
+    try:
+        import json
+        default = JARVIS_CHROME_PROFILE / "Default"
+        default.mkdir(parents=True, exist_ok=True)
+        prefs_file = default / "Preferences"
+        prefs = {}
+        if prefs_file.exists():
+            prefs = json.loads(prefs_file.read_text(encoding="utf-8", errors="ignore") or "{}")
+        prefs.setdefault("session", {})["restore_on_startup"] = 1
+        prefs.setdefault("profile", {})["exit_type"] = "Normal"
+        prefs_file.write_text(json.dumps(prefs), encoding="utf-8")
+    except Exception as e:
+        print(f"[Browser] Could not set Jarvis profile prefs: {e}")
     return str(JARVIS_CHROME_PROFILE)
+
+
+def _clear_stale_singleton_lock(profile_dir: str) -> None:
+    """
+    Remove a SingletonLock left behind by a Chrome that is no longer running.
+    A stale lock otherwise forces a fallback to an empty (logged-out) profile.
+    Only clears the lock if the PID it references is not alive.
+    """
+    lock = Path(profile_dir) / "SingletonLock"
+    try:
+        if not lock.is_symlink() and not lock.exists():
+            return
+        target = os.readlink(lock) if lock.is_symlink() else ""
+        pid = None
+        if "-" in target:
+            tail = target.rsplit("-", 1)[-1]
+            if tail.isdigit():
+                pid = int(tail)
+        alive = False
+        if pid:
+            try:
+                os.kill(pid, 0)
+                alive = True
+            except OSError:
+                alive = False
+        if alive:
+            return  # a live Chrome holds it — do not touch
+        for name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+            p = Path(profile_dir) / name
+            if p.is_symlink() or p.exists():
+                p.unlink(missing_ok=True)
+        print(f"[Browser] Cleared stale singleton lock in {profile_dir}")
+    except Exception as e:
+        print(f"[Browser] Lock cleanup skipped: {e}")
 
 
 def _user_agent() -> str:
@@ -708,6 +757,10 @@ class _BrowserSession:
         else:
             profile = _real_profile_dir(self.browser_name)
 
+        # A Chrome that didn't exit cleanly leaves a SingletonLock that would
+        # otherwise force a fallback to an empty (logged-out) profile.
+        _clear_stale_singleton_lock(profile)
+
         kwargs = {
             "headless":    False,
             "slow_mo":     0,
@@ -736,12 +789,28 @@ class _BrowserSession:
 
         try:
             self._context = await engine_obj.launch_persistent_context(profile, **kwargs)
-            await asyncio.sleep(0.5) 
+            await asyncio.sleep(0.5)
             self._page = await self._context.new_page()
             print(f"[Browser] ✅ Launched [{label}] profile={profile}")
             return
         except Exception as e:
-            print(f"[Browser] ⚠️  Real profile failed for {label}: {e}")
+            print(f"[Browser] ⚠️  Launch failed for {label}: {e}")
+
+        # jarvis_chrome holds the user's logins — NEVER fall back to an empty
+        # profile (that silently logs the user out). Clear the lock, retry once.
+        if self.browser_name == "jarvis_chrome":
+            _clear_stale_singleton_lock(profile)
+            try:
+                self._context = await engine_obj.launch_persistent_context(profile, **kwargs)
+                await asyncio.sleep(0.5)
+                self._page = await self._context.new_page()
+                print(f"[Browser] ✅ Launched [{label}] (retry) profile={profile}")
+                return
+            except Exception as e2:
+                raise RuntimeError(
+                    f"Could not launch Jarvis Chrome profile ({profile}); "
+                    f"another Chrome may be using it. Error: {e2}"
+                ) from e2
 
         jarvis_profile = str(Path.home() / ".jarvis_profiles" / self.browser_name)
         Path(jarvis_profile).mkdir(parents=True, exist_ok=True)
@@ -1056,7 +1125,18 @@ def browser_control(
     browser_key = _browser_key(browser)
     current_window_value = params.get("current_window", params.get("use_current_window"))
     use_current_window = _as_bool(current_window_value)
-    if _OS == "Darwin" and browser_key == "jarvis_chrome":
+    # macOS default: drive Chrome through Jarvis's own logged-in profile via
+    # Playwright (reliable DOM control, real persistent logins). The visible
+    # current-window path (AppleScript/pyautogui) is opt-in via current_window=true.
+    if (
+        _OS == "Darwin"
+        and not use_current_window
+        and browser_key in (None, "chrome", "jarvis_chrome")
+    ):
+        browser = "jarvis_chrome"
+        browser_key = "jarvis_chrome"
+    elif _OS == "Darwin" and browser_key == "jarvis_chrome":
+        # Explicit current_window + jarvis target → use the visible Chrome window.
         browser_key = "chrome"
         browser = "chrome"
     chrome_navigation = (
@@ -1070,19 +1150,12 @@ def browser_control(
     }
     chrome_action_without_browser = _OS == "Darwin" and browser_key is None
     chrome_action = _OS == "Darwin" and (browser_key == "chrome" or chrome_action_without_browser)
-    if chrome_navigation and current_window_value is None:
-        use_current_window = True
-    if chrome_navigation and _explicit_false(current_window_value):
-        use_current_window = False
     result  = "Unknown action."
 
     if action == "switch":
         target = browser or params.get("target", "").lower().strip()
-        if _OS == "Darwin" and _browser_key(target) == "jarvis_chrome":
-            target = "chrome"
-        if _OS == "Darwin" and _is_chrome_name(target):
-            _registry._active_browser = "chrome"
-            result = "Active browser -> chrome (current Chrome window)."
+        if _OS == "Darwin" and _browser_key(target) in ("chrome", "jarvis_chrome"):
+            result = _registry.switch("jarvis_chrome")
         else:
             result = _registry.switch(target) if target else "Please specify a browser."
         _log(player, result)

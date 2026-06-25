@@ -771,6 +771,43 @@ class _BrowserSession:
                         "windowId": wid, "bounds": {"windowState": "maximized"}})
                 except Exception:
                     pass
+                # Belt-and-suspenders for macOS, where CDP "maximized" sometimes
+                # doesn't stick: zoom the front Chrome window via AppleScript
+                # (equivalent to clicking the green maximize button).
+                if _OS == "Darwin":
+                    try:
+                        await asyncio.sleep(0.3)
+                        sw, sh = _screen_size()
+                        script = (
+                            'tell application "Google Chrome"\n'
+                            '  activate\n'
+                            f'  set bounds of front window to {{0, 22, {sw}, {sh}}}\n'
+                            'end tell'
+                        )
+                        await asyncio.to_thread(
+                            subprocess.run,
+                            ["osascript", "-e", script],
+                            capture_output=True, timeout=5,
+                        )
+                    except Exception:
+                        pass
+                # Diagnostic: record the actual resulting window size so we can
+                # tell what the running app produces (vs an isolated test).
+                try:
+                    cdp2 = await self._context.new_cdp_session(self._page)
+                    info2 = await cdp2.send("Browser.getWindowForTarget")
+                    bounds = await cdp2.send(
+                        "Browser.getWindowBounds", {"windowId": info2["windowId"]})
+                    dbg = JARVIS_CHROME_PROFILE / "_jarvis_window_debug.json"
+                    import json as _json
+                    dbg.write_text(_json.dumps({
+                        "browser": self.browser_name,
+                        "screen": list(_screen_size()),
+                        "bounds": bounds.get("bounds"),
+                    }))
+                    print(f"[Browser] window after launch: {bounds.get('bounds')}")
+                except Exception:
+                    pass
 
         self._adopt_first_page = _adopt_first_page
 

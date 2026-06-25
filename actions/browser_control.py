@@ -1318,9 +1318,14 @@ def browser_control(
     browser_key = _browser_key(browser)
     current_window_value = params.get("current_window", params.get("use_current_window"))
     use_current_window = _as_bool(current_window_value)
+    # On macOS always drive Jarvis's own window. The model sometimes sets
+    # current_window=true on its own, which would open the user's separate real
+    # Chrome window — ignore it so everything stays in the single Jarvis window.
+    if _OS == "Darwin":
+        use_current_window = False
+        current_window_value = None
     # macOS default: drive Chrome through Jarvis's own logged-in profile via
-    # Playwright (reliable DOM control, real persistent logins). The visible
-    # current-window path (AppleScript/pyautogui) is opt-in via current_window=true.
+    # Playwright (reliable DOM control, real persistent logins).
     if (
         _OS == "Darwin"
         and not use_current_window

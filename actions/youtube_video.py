@@ -78,6 +78,14 @@ def _load_api_config() -> dict:
 
 
 def _open_url(url: str) -> None:
+    # Open inside Jarvis's own browser window (current tab) so videos don't pop
+    # up in a separate window via the system default browser.
+    try:
+        from actions.browser_control import browser_control
+        browser_control({"action": "go_to", "url": url})
+        return
+    except Exception as e:
+        print(f"[YouTube] browser_control open failed ({e}); using system open")
     try:
         if is_mac():
             subprocess.Popen(["open", url])

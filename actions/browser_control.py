@@ -767,10 +767,12 @@ class _BrowserSession:
                     except Exception:
                         pass
                     await asyncio.sleep(0.2)
-                    # True full screen (covers the menu bar too). Instance-targeted
-                    # via CDP, so it never hits the user's own Chrome window.
+                    # Maximized (not native "fullscreen"): on macOS fullscreen
+                    # puts the window in its own Space, so new tabs spawn as
+                    # separate windows. Maximized keeps one window with proper
+                    # tab behavior, filling the screen below the menu bar.
                     await cdp.send("Browser.setWindowBounds", {
-                        "windowId": wid, "bounds": {"windowState": "fullscreen"}})
+                        "windowId": wid, "bounds": {"windowState": "maximized"}})
                 except Exception:
                     pass
                 # NOTE: no AppleScript here — with the user's own Chrome also

@@ -143,7 +143,7 @@ def _first_youtube_url(value: str) -> str | None:
     if not value:
         return None
     match = re.search(r"https?://(?:www\.)?(?:youtube\.com|youtu\.be)/[^\s]+", value)
-    return match.group(0).rstrip(".,;)")
+    return match.group(0).rstrip(".,;)") if match else None
 
 
 def _get_current_browser_youtube_url() -> str | None:

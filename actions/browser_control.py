@@ -891,6 +891,10 @@ class _BrowserSession:
                 "--no-default-browser-check",
                 "--disable-features=Translate",
                 "--disable-infobars",
+                # Let YouTube start playing on navigation without a click. This is
+                # a supported flag (no "unsupported flag" warning bar) and fixes
+                # videos opening paused when launched by voice.
+                "--autoplay-policy=no-user-gesture-required",
             ],
         }
 

@@ -5,6 +5,7 @@ import asyncio
 import concurrent.futures
 import os
 import platform
+import re
 import shutil
 import subprocess
 import threading
@@ -537,6 +538,30 @@ _ALIASES: dict[str, str] = {
 }
 
 
+_ORDINAL_WORDS: dict[int, tuple[str, ...]] = {
+    0: ("bovenste", "eerste", "first", "top", "1e", "1ste", "1st"),
+    1: ("tweede", "second", "2e", "2nd"),
+    2: ("derde", "third", "3e", "3rd"),
+    3: ("vierde", "fourth", "4e", "4th"),
+    4: ("vijfde", "fifth", "5e", "5th"),
+}
+
+
+def _parse_ordinal(text: str | None) -> int | None:
+    """
+    Map a positional description to a 0-based index.
+    "bovenste/eerste/first/top" -> 0, "tweede/second" -> 1, "laatste/last" -> -1.
+    Returns None when no positional word is present.
+    """
+    t = (text or "").lower()
+    if re.search(r"\b(laatste|last)\b", t):
+        return -1
+    for idx, words in _ORDINAL_WORDS.items():
+        if any(re.search(rf"\b{re.escape(w)}\b", t) for w in words):
+            return idx
+    return None
+
+
 def _browser_key(name: str | None) -> str | None:
     if not name:
         return None
@@ -967,6 +992,32 @@ class _BrowserSession:
                 return f"Clicked: '{description}'"
             except Exception:
                 pass
+
+        # Positional fallback: "open the top/first email", "second item", "last row".
+        # These name a position, not an element label — click the n-th list row.
+        ordinal = _parse_ordinal(description)
+        if ordinal is not None:
+            row_selectors = (
+                "tr.zA",                          # Gmail conversation rows
+                "[role='main'] [role='row']",
+                "[role='listitem']",
+                "[role='article']",
+                "main article",
+                "main ul li a",
+            )
+            for sel in row_selectors:
+                try:
+                    loc = page.locator(sel)
+                    n = await loc.count()
+                    if n == 0:
+                        continue
+                    idx = ordinal if ordinal >= 0 else n + ordinal
+                    if 0 <= idx < n:
+                        await loc.nth(idx).click(timeout=5_000)
+                        return f"Clicked item #{idx + 1} ({sel}): '{description}'"
+                except Exception:
+                    continue
+
         return f"Could not find element: '{description}'"
 
     async def smart_type(self, description: str, text: str) -> str:
@@ -1006,8 +1057,67 @@ class _BrowserSession:
             await page.close()
             pages = ctx.pages
             self._page = pages[-1] if pages else None
+            if self._page:
+                try:
+                    await self._page.bring_to_front()
+                except Exception:
+                    pass
             return "Tab closed."
         return "No active tab to close."
+
+    async def list_tabs(self) -> str:
+        page = await self._get_page()
+        pages = page.context.pages
+        if not pages:
+            return "No open tabs."
+        lines = []
+        for i, p in enumerate(pages):
+            try:
+                title = await p.title()
+            except Exception:
+                title = ""
+            marker = " ◀ active" if p is self._page else ""
+            lines.append(f"  [{i}] {title[:45]} — {p.url}{marker}")
+        return "Open tabs:\n" + "\n".join(lines)
+
+    async def switch_tab(self, index=None, match: str = None) -> str:
+        """Switch the active tab by index (0-based, negatives allowed) or by a
+        URL/title substring (e.g. 'x', 'gmail')."""
+        page  = await self._get_page()
+        pages = page.context.pages
+        if not pages:
+            return "No open tabs."
+
+        target = None
+        if index is not None and str(index).lstrip("-").isdigit():
+            i = int(index)
+            if -len(pages) <= i < len(pages):
+                target = pages[i]
+
+        if target is None and match:
+            m = str(match).lower().strip()
+            for p in pages:
+                try:
+                    title = (await p.title()).lower()
+                except Exception:
+                    title = ""
+                if m and (m in p.url.lower() or m in title):
+                    target = p
+                    break
+
+        if target is None:
+            return f"No tab matched (index={index}, match={match})."
+
+        self._page = target
+        try:
+            await target.bring_to_front()
+        except Exception:
+            pass
+        try:
+            title = await target.title()
+        except Exception:
+            title = ""
+        return f"Switched to tab: {title[:50]} ({target.url})"
 
     async def screenshot(self, path: str = None) -> str:
         page = await self._get_page()
@@ -1154,7 +1264,11 @@ def browser_control(
 
     if action == "switch":
         target = browser or params.get("target", "").lower().strip()
-        if _OS == "Darwin" and _browser_key(target) in ("chrome", "jarvis_chrome"):
+        # Safety net: "switch" with a tab index/match means switch TAB, not browser.
+        if not target and (params.get("index") is not None or params.get("match")):
+            sess = _registry.get(browser)
+            result = sess.run(sess.switch_tab(params.get("index"), params.get("match")))
+        elif _OS == "Darwin" and _browser_key(target) in ("chrome", "jarvis_chrome"):
             result = _registry.switch("jarvis_chrome")
         else:
             result = _registry.switch(target) if target else "Please specify a browser."
@@ -1242,6 +1356,13 @@ def browser_control(
             result = sess.run(sess.new_tab(params.get("url", "")))
         elif action == "close_tab":
             result = sess.run(sess.close_tab())
+        elif action == "switch_tab":
+            result = sess.run(sess.switch_tab(
+                params.get("index"),
+                params.get("match") or params.get("description") or params.get("text"),
+            ))
+        elif action == "list_tabs":
+            result = sess.run(sess.list_tabs())
         elif action == "screenshot":
             result = sess.run(sess.screenshot(params.get("path")))
         elif action == "back":

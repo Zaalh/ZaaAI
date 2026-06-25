@@ -771,28 +771,10 @@ class _BrowserSession:
                         "windowId": wid, "bounds": {"windowState": "maximized"}})
                 except Exception:
                     pass
-                # Belt-and-suspenders for macOS, where CDP "maximized" sometimes
-                # doesn't stick: zoom the front Chrome window via AppleScript
-                # (equivalent to clicking the green maximize button).
-                if _OS == "Darwin":
-                    try:
-                        await asyncio.sleep(0.3)
-                        # Let macOS size the window to the real screen ("zoom",
-                        # the green button). Resolution/Retina-scaling independent,
-                        # so no pixel math that breaks on 5K/HiDPI displays.
-                        script = (
-                            'tell application "Google Chrome"\n'
-                            '  activate\n'
-                            '  set zoomed of front window to true\n'
-                            'end tell'
-                        )
-                        await asyncio.to_thread(
-                            subprocess.run,
-                            ["osascript", "-e", script],
-                            capture_output=True, timeout=5,
-                        )
-                    except Exception:
-                        pass
+                # NOTE: no AppleScript "zoom" here — with the user's own Chrome
+                # also running, 'front window of "Google Chrome"' is ambiguous and
+                # may target the wrong instance. CDP above targets exactly this
+                # Playwright window.
                 # Diagnostic: record the actual resulting window size so we can
                 # tell what the running app produces (vs an isolated test).
                 try:

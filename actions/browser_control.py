@@ -777,11 +777,13 @@ class _BrowserSession:
                 if _OS == "Darwin":
                     try:
                         await asyncio.sleep(0.3)
-                        sw, sh = _screen_size()
+                        # Let macOS size the window to the real screen ("zoom",
+                        # the green button). Resolution/Retina-scaling independent,
+                        # so no pixel math that breaks on 5K/HiDPI displays.
                         script = (
                             'tell application "Google Chrome"\n'
                             '  activate\n'
-                            f'  set bounds of front window to {{0, 22, {sw}, {sh}}}\n'
+                            '  set zoomed of front window to true\n'
                             'end tell'
                         )
                         await asyncio.to_thread(
@@ -870,17 +872,15 @@ class _BrowserSession:
         # otherwise force a fallback to an empty (logged-out) profile.
         _clear_stale_singleton_lock(profile)
 
-        _sw, _sh = _screen_size()
         kwargs = {
             "headless":    False,
             "slow_mo":     0,
             "viewport":    None,
             "no_viewport": True,
             "args": [
-                # Force full-screen size at launch (reliable on macOS, where
-                # --start-maximized is often ignored). CDP maximize is a backup.
-                "--window-position=0,0",
-                f"--window-size={_sw},{_sh}",
+                # Window sizing is finalized after launch via AppleScript "zoom"
+                # (screen/Retina-scaling independent). --start-maximized is just
+                # an initial hint; it is unreliable on macOS by itself.
                 "--start-maximized",
                 "--disable-blink-features=AutomationControlled",
                 "--no-first-run",

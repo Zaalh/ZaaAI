@@ -8,6 +8,7 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import threading
 from pathlib import Path
 from typing import Optional
@@ -22,6 +23,15 @@ from playwright.async_api import (
 )
 _OS = platform.system()   # "Windows" | "Darwin" | "Linux"
 JARVIS_CHROME_PROFILE = Path.home() / ".jarvis_chrome_profile"
+
+
+def _get_base_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).parent
+    return Path(__file__).resolve().parent.parent
+
+
+BASE_DIR = _get_base_dir()
 
 def _normalize_url(url: str) -> str:
     """
@@ -1209,7 +1219,7 @@ class _BrowserSession:
                 save_path = path
             else:
                 # Jarvis workspace: outputs/screenshots/ (not the Desktop)
-                shots_dir = Path(__file__).resolve().parent.parent / "outputs" / "screenshots"
+                shots_dir = BASE_DIR / "outputs" / "screenshots"
                 shots_dir.mkdir(parents=True, exist_ok=True)
                 save_path = str(shots_dir / "jarvis_screenshot.png")
             await page.screenshot(path=save_path, full_page=False)

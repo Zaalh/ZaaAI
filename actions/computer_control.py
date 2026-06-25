@@ -79,7 +79,7 @@ _SAFE_SCREENSHOT_ROOTS = (
 def _safe_screenshot_path(requested: str | None) -> Path:
     # Jarvis workspace: outputs/screenshots/ (not the Desktop). Ensure it exists
     # so every fallback return below is writable.
-    shots_dir = Path(__file__).resolve().parent.parent / "outputs" / "screenshots"
+    shots_dir = _BASE / "outputs" / "screenshots"
     try:
         shots_dir.mkdir(parents=True, exist_ok=True)
     except Exception:

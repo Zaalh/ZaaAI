@@ -727,6 +727,24 @@ class _BrowserSession:
         if self._context is not None:
             return
 
+        async def _adopt_first_page(maximize: bool = True) -> None:
+            # Reuse the page the persistent context already opened instead of
+            # spawning a second blank tab, then maximize the window.
+            pages = self._context.pages
+            self._page = pages[0] if pages else await self._context.new_page()
+            if maximize:
+                try:
+                    cdp = await self._context.new_cdp_session(self._page)
+                    info = await cdp.send("Browser.getWindowForTarget")
+                    await cdp.send("Browser.setWindowBounds", {
+                        "windowId": info["windowId"],
+                        "bounds": {"windowState": "maximized"},
+                    })
+                except Exception:
+                    pass
+
+        self._adopt_first_page = _adopt_first_page
+
         if self._spec is None:
             raise RuntimeError(
                 f"'{self.browser_name}' bu platformda ({_OS}) desteklenmiyor."
@@ -815,7 +833,7 @@ class _BrowserSession:
         try:
             self._context = await engine_obj.launch_persistent_context(profile, **kwargs)
             await asyncio.sleep(0.5)
-            self._page = await self._context.new_page()
+            await self._adopt_first_page()
             print(f"[Browser] ✅ Launched [{label}] profile={profile}")
             return
         except Exception as e:
@@ -828,7 +846,7 @@ class _BrowserSession:
             try:
                 self._context = await engine_obj.launch_persistent_context(profile, **kwargs)
                 await asyncio.sleep(0.5)
-                self._page = await self._context.new_page()
+                await self._adopt_first_page()
                 print(f"[Browser] ✅ Launched [{label}] (retry) profile={profile}")
                 return
             except Exception as e2:
@@ -844,7 +862,7 @@ class _BrowserSession:
         try:
             self._context = await engine_obj.launch_persistent_context(jarvis_profile, **kwargs)
             await asyncio.sleep(0.5)
-            self._page = await self._context.new_page()
+            await self._adopt_first_page()
             print(f"[Browser] ✅ Launched [{label}] with JARVIS profile")
         except Exception as e2:
             raise RuntimeError(f"Could not launch {self.browser_name}: {e2}") from e2

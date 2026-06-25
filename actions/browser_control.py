@@ -872,7 +872,8 @@ class _BrowserSession:
                 # (screen/Retina-scaling independent). --start-maximized is just
                 # an initial hint; it is unreliable on macOS by itself.
                 "--start-maximized",
-                "--disable-blink-features=AutomationControlled",
+                # NOTE: do NOT add --disable-blink-features=AutomationControlled;
+                # Chrome flags it as an unsupported flag and shows a warning bar.
                 "--no-first-run",
                 "--disable-default-apps",
                 "--no-default-browser-check",

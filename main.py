@@ -3,7 +3,9 @@ import re
 import threading
 import json
 import sys
+import logging
 import traceback
+from types import SimpleNamespace
 from datetime import datetime
 from pathlib import Path
 
@@ -13,6 +15,20 @@ from google.genai import types
 from ui import JarvisUI
 from memory.memory_manager import (
     load_memory, update_memory, format_memory_for_prompt,
+)
+from memory.memory_store import (
+    add_artifact,
+    add_message,
+    add_tool_call,
+    delete_source,
+    get_source,
+    import_existing_youtube_transcripts,
+    latest_artifact,
+    list_sources,
+    parse_youtube_transcript_result,
+    recent_context,
+    search_sources as search_memory_sources,
+    start_session,
 )
 
 from actions.file_processor import file_processor
@@ -32,6 +48,9 @@ from actions.dev_agent         import dev_agent
 from actions.web_search        import web_search as web_search_action
 from actions.computer_control  import computer_control
 from actions.game_updater      import game_updater
+from actions.cgm_reader        import cgm_reader
+from core.mcp_client           import MCPManager
+from core.llm_client           import call_llm
 
 
 def get_base_dir():
@@ -43,11 +62,60 @@ def get_base_dir():
 BASE_DIR        = get_base_dir()
 API_CONFIG_PATH = BASE_DIR / "config" / "api_keys.json"
 PROMPT_PATH     = BASE_DIR / "core" / "prompt.txt"
+MCP_CONFIG_PATH = BASE_DIR / "config" / "mcp_servers.json"
 LIVE_MODEL          = "models/gemini-2.5-flash-native-audio-preview-12-2025"
 CHANNELS            = 1
 SEND_SAMPLE_RATE    = 16000
 RECEIVE_SAMPLE_RATE = 24000
 CHUNK_SIZE          = 1024
+
+
+def _build_logger() -> logging.Logger:
+    """File + console logger so tool routing stays visible and is persisted.
+
+    Writes timestamped lines to logs/jarvis.log (kept across runs) and mirrors
+    them to stdout. The file rotates at 1 MB (keeping 3 backups) so it never
+    grows unbounded, and each run starts with a session banner so separate
+    sessions are easy to tell apart in the single append-only file.
+    """
+    from logging.handlers import RotatingFileHandler
+
+    log = logging.getLogger("jarvis")
+    if log.handlers:                     # already configured (e.g. reimport)
+        return log
+    log.setLevel(logging.INFO)
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S")
+
+    log_dir = BASE_DIR / "logs"
+    log_dir.mkdir(exist_ok=True)
+    fh = RotatingFileHandler(
+        log_dir / "jarvis.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8"
+    )
+    fh.setFormatter(fmt)
+    log.addHandler(fh)
+
+    sh = logging.StreamHandler(sys.stdout)
+    sh.setFormatter(fmt)
+    log.addHandler(sh)
+
+    log.info("═" * 18 + f" SESSIE START {datetime.now():%Y-%m-%d %H:%M:%S} " + "═" * 18)
+    return log
+
+
+LOG = _build_logger()
+
+
+class LiveSessionExpired(Exception):
+    """Raised when the Gemini Live websocket times out and should reconnect."""
+
+
+def _is_live_deadline_error(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return (
+        "1011" in text
+        and "deadline expired" in text
+    )
+
 
 def _get_api_key() -> str:
     with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -65,8 +133,12 @@ def _load_system_prompt() -> str:
         )
 
 _CTRL_RE = re.compile(r"<ctrl\d+>", re.IGNORECASE)
+_YOUTUBE_URL_RE = re.compile(
+    r"https?://(?:www\.)?(?:youtube\.com|youtu\.be)/[^\s]+",
+    re.IGNORECASE,
+)
 
-def _clean_transcript(text: str) -> str:    
+def _clean_transcript(text: str) -> str:
     text = _CTRL_RE.sub("", text)
     text = re.sub(r"[\x00-\x08\x0b-\x1f]", "", text)
     return text.strip()
@@ -146,16 +218,20 @@ TOOL_DECLARATIONS = [
         "name": "youtube_video",
         "description": (
             "Controls YouTube. Use for: playing videos, summarizing a video's content, "
-            "getting video info, or showing trending videos."
+            "transcribing a video's transcript, getting video info, or showing trending videos. "
+            "Prefer this tool over MCP tools for YouTube video analysis or transcript-based "
+            "summaries. When the user provides a YouTube URL, pass that exact URL in the url "
+            "parameter; do not search for it or replace it with another video. If the user asks "
+            "to transcribe, use action='transcribe', not action='summarize'."
         ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "action": {"type": "STRING", "description": "play | summarize | get_info | trending (default: play)"},
+                "action": {"type": "STRING", "description": "play | summarize | transcribe | get_info | trending (default: play)"},
                 "query":  {"type": "STRING", "description": "Search query for play action"},
                 "save":   {"type": "BOOLEAN", "description": "Save summary to Notepad (summarize only)"},
                 "region": {"type": "STRING", "description": "Country code for trending e.g. TR, US"},
-                "url":    {"type": "STRING", "description": "Video URL for get_info action"},
+                "url":    {"type": "STRING", "description": "Exact YouTube video URL for play, summarize, and get_info actions"},
             },
             "required": []
         }
@@ -183,16 +259,17 @@ TOOL_DECLARATIONS = [
         "description": (
             "Controls the computer: volume, brightness, window management, keyboard shortcuts, "
             "typing text on screen, closing apps, fullscreen, dark mode, WiFi, restart, shutdown, "
-            "scrolling, tab management, zoom, screenshots, lock screen, refresh/reload page. "
-            "Use for ANY single simple OS/browser keyboard command such as scroll, reload, tab switching, "
-            "zoom, close, fullscreen, and other current-window actions."
+            "tab management, zoom, screenshots, lock screen, refresh/reload page. "
+            "Use for ANY single simple OS/browser keyboard command such as reload, tab switching, "
+            "zoom, close, fullscreen, and other current-window actions. "
+            "Do NOT use this for scrolling — scrolling and any directional page movement belong to computer_control."
         ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "action":      {"type": "STRING", "description": "The action to perform"},
+                "action":      {"type": "STRING", "description": "Exact action name. Volume: 'volume_up', 'volume_down', 'volume_mute', or 'volume_set' (with value 0-100). Also: 'brightness_up', 'brightness_down', 'dark_mode', 'wifi_on', 'wifi_off', 'lock_screen', 'fullscreen', etc."},
                 "description": {"type": "STRING", "description": "Natural language description of what to do"},
-                "value":       {"type": "STRING", "description": "Optional value: volume level, text to type, etc."}
+                "value":       {"type": "STRING", "description": "Optional value: e.g. volume level 0-100 for volume_set, text to type, etc."}
             },
             "required": []
         }
@@ -304,8 +381,10 @@ TOOL_DECLARATIONS = [
         "description": (
             "Direct computer control for the current visible app/window: type, click, hotkeys, scroll, "
             "move mouse, screenshots, find elements on screen, and click visible elements by description. "
+            "This is the ONLY tool for scrolling and directional page movement (scroll up/down/left/right) — "
+            "use action='scroll' with direction and amount. "
             "Use this for current Chrome page elements, buttons, fields, menus, tabs, and any user request "
-            "that says click/type/select on what is visible."
+            "that says click/type/select/scroll on what is visible."
         ),
         "parameters": {
             "type": "OBJECT",
@@ -317,7 +396,7 @@ TOOL_DECLARATIONS = [
                 "keys":        {"type": "STRING", "description": "Key combination e.g. 'ctrl+c'. On macOS prefer 'command+c', 'command+l', 'command+t', etc."},
                 "key":         {"type": "STRING", "description": "Single key e.g. 'enter'"},
                 "direction":   {"type": "STRING", "description": "up | down | left | right"},
-                "amount":      {"type": "INTEGER", "description": "Scroll amount (default: 3)"},
+                "amount":      {"type": "INTEGER", "description": "Scroll steps, 1-12 (default 3 = gentle, ~6 = half a screen, ~10-12 = a full page). Do NOT send large numbers like 100 or 800."},
                 "seconds":     {"type": "NUMBER",  "description": "Seconds to wait"},
                 "title":       {"type": "STRING",  "description": "Window title for focus_window"},
                 "description": {"type": "STRING",  "description": "Element description for screen_find/screen_click"},
@@ -348,6 +427,41 @@ TOOL_DECLARATIONS = [
                 "hour":      {"type": "INTEGER", "description": "Hour for scheduled update 0-23 (default: 3)"},
                 "minute":    {"type": "INTEGER", "description": "Minute for scheduled update 0-59 (default: 0)"},
                 "shutdown_when_done": {"type": "BOOLEAN", "description": "Shut down PC when download finishes"},
+            },
+            "required": []
+        }
+    },
+    {
+        "name": "cgm_reader",
+        "description": (
+            "Reads the user's local CGM/glucose monitor directly over HTTP and analyzes the current glucose value, "
+            "trend, delta, timestamp, endpoint type, historical patterns, time in range, highs, lows, and variability. "
+            "Use this for any request about the user's glucose, blood sugar, bloedsuiker, glucosewaarde, CGM, "
+            "sensor, Libre, Nightscout, xDrip, or glucose patterns. Prefer this over screenshots or browser vision."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "action": {
+                    "type": "STRING",
+                    "description": "current for the latest value, analyze for historical pattern analysis. Default: current"
+                },
+                "url": {
+                    "type": "STRING",
+                    "description": "CGM base URL. Default: http://192.168.178.240:1337/"
+                },
+                "hours": {
+                    "type": "NUMBER",
+                    "description": "History window in hours for action=analyze. Examples: 6, 12, 24, 48. Default: 24"
+                },
+                "count": {
+                    "type": "INTEGER",
+                    "description": "Maximum number of CGM readings to request for analysis. Default is derived from hours"
+                },
+                "timeout": {
+                    "type": "NUMBER",
+                    "description": "HTTP timeout in seconds. Default: 5"
+                },
             },
             "required": []
         }
@@ -498,6 +612,14 @@ class JarvisLive:
         self.ui.on_remote_clicked = self._make_remote_key
         self._turn_done_event: asyncio.Event | None = None
         self._dashboard     = None
+        self.mcp            = MCPManager(MCP_CONFIG_PATH, LOG)
+        self._memory_session_id = start_session()
+        import_existing_youtube_transcripts(self._memory_session_id)
+        self._last_youtube_url: str | None = None
+        self._last_youtube_transcript_path: str | None = None
+        self._last_youtube_transcript_text: str | None = None
+        self._youtube_excerpt_cache: dict[tuple[int, str], str] = {}
+        self._registered_artifact_paths: set[str] = set()
 
     def _make_remote_key(self):
         """Called from Qt main thread when user presses Remote Control."""
@@ -513,13 +635,10 @@ class JarvisLive:
         return url, key, f"{url}/auto-login?key={key}", manual
 
     def _on_text_command(self, text: str):
-        if not self._loop or not self.session:
+        if not self._loop:
             return
         asyncio.run_coroutine_threadsafe(
-            self.session.send_client_content(
-                turns={"parts": [{"text": text}]},
-                turn_complete=True
-            ),
+            self._handle_text_command(text, source="UI"),
             self._loop
         )
 
@@ -565,14 +684,20 @@ class JarvisLive:
         parts = [time_ctx]
         if mem_str:
             parts.append(mem_str)
+        recent_mem = self._recent_persistent_context()
+        if recent_mem:
+            parts.append(recent_mem)
         parts.append(sys_prompt)
+        live_youtube_ctx = self._youtube_transcript_context_for_live()
+        if live_youtube_ctx:
+            parts.append(live_youtube_ctx)
 
         return types.LiveConnectConfig(
             response_modalities=["AUDIO"],
             output_audio_transcription={},
             input_audio_transcription={},
             system_instruction="\n".join(parts),
-            tools=[{"function_declarations": TOOL_DECLARATIONS}],
+            tools=[{"function_declarations": TOOL_DECLARATIONS + self.mcp.declarations}],
             session_resumption=types.SessionResumptionConfig(),
             speech_config=types.SpeechConfig(
                 voice_config=types.VoiceConfig(
@@ -583,12 +708,962 @@ class JarvisLive:
             ),
         )
 
+    def _text_chat_provider(self) -> str:
+        try:
+            cfg = json.loads(API_CONFIG_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            cfg = {}
+        raw = str(
+            cfg.get("text_chat_provider")
+            or cfg.get("chat_provider")
+            or cfg.get("llm_provider")
+            or "gemini"
+        ).strip().lower()
+        if raw in {"ollama", "ollama_cloud", "local_ollama", "local"}:
+            return "ollama"
+        return "gemini"
+
+    async def _handle_text_command(self, text: str, source: str = "UI") -> None:
+        if self._text_chat_provider() == "ollama":
+            await self._handle_ollama_text_command(text, source=source)
+            return
+        await self._handle_gemini_text_command(text, source=source)
+
+    async def _handle_gemini_text_command(self, text: str, source: str = "UI") -> None:
+        text = (text or "").strip()
+        if not text:
+            return
+        self._remember_youtube_url(text)
+        LOG.info(f"🗣️  You ({source}/Gemini): {text}")
+        self._log_memory_message("user", text)
+        if source != "UI":
+            self.ui.write_log(f"You: {text}")
+        try:
+            if await self._handle_memory_command(text):
+                return
+        except Exception as e:
+            LOG.error(f"❌ Memory command failed: {e}\n{traceback.format_exc()}")
+            self.ui.write_log(f"ERR: Memory command — {str(e)[:160]}")
+            return
+        if not self.session:
+            LOG.warning(f"{source} command dropped (no Gemini Live session): {text}")
+            self.ui.write_log("ERR: Gemini chat unavailable; no live session.")
+            return
+        await self.session.send_client_content(
+            turns={"parts": [{"text": text}]},
+            turn_complete=True,
+        )
+        self.ui.write_log(f"[{source}]: {text}")
+
+    def _text_system_prompt(self) -> str:
+        memory     = load_memory()
+        mem_str    = format_memory_for_prompt(memory)
+        sys_prompt = _load_system_prompt()
+
+        now      = datetime.now()
+        time_str = now.strftime("%A, %B %d, %Y — %I:%M %p")
+        parts = [
+            "[CURRENT DATE & TIME]",
+            f"Right now it is: {time_str}",
+            "Use this to calculate exact times for reminders.",
+            "",
+        ]
+        if mem_str:
+            parts.extend([mem_str, ""])
+        recent_mem = self._recent_persistent_context()
+        if recent_mem:
+            parts.extend([recent_mem, ""])
+        parts.extend([
+            sys_prompt,
+            "",
+            "[TEXT CHAT MODE]",
+            "Reply with concise text. Use tools when they are needed to complete the user's request.",
+        ])
+        return "\n".join(parts)
+
+    def _ollama_schema(self, schema: dict | None) -> dict:
+        if not isinstance(schema, dict):
+            return {"type": "object", "properties": {}}
+        out = {}
+        for key, value in schema.items():
+            if key == "type" and isinstance(value, str):
+                out[key] = value.lower()
+            elif key == "properties" and isinstance(value, dict):
+                out[key] = {k: self._ollama_schema(v) for k, v in value.items()}
+            elif key == "items":
+                out[key] = self._ollama_schema(value)
+            elif key in {"description", "enum", "required"}:
+                out[key] = value
+        if "type" not in out:
+            out["type"] = "object"
+        if out["type"] == "object" and "properties" not in out:
+            out["properties"] = {}
+        return out
+
+    def _ollama_tools(self) -> list[dict]:
+        tools = []
+        for decl in TOOL_DECLARATIONS + self.mcp.declarations:
+            tools.append({
+                "type": "function",
+                "function": {
+                    "name": decl["name"],
+                    "description": decl.get("description", ""),
+                    "parameters": self._ollama_schema(decl.get("parameters")),
+                },
+            })
+        return tools
+
+    def _extract_youtube_url(self, value: str) -> str | None:
+        match = _YOUTUBE_URL_RE.search(value or "")
+        return match.group(0).rstrip(".,;)") if match else None
+
+    async def _broadcast_jarvis_text(self, text: str) -> None:
+        if self._dashboard:
+            await self._dashboard.broadcast({
+                "type": "log", "speaker": "jarvis",
+                "text": text,
+                "ts": datetime.now().isoformat(),
+            })
+
+    def _remember_youtube_url(self, text: str) -> None:
+        url = self._extract_youtube_url(text)
+        if url:
+            self._last_youtube_url = url
+
+    def _log_memory_message(self, role: str, content: str) -> None:
+        add_message(self._memory_session_id, role, content)
+
+    def _remember_latest_youtube_artifact(self) -> bool:
+        artifact = latest_artifact("youtube_transcript")
+        if not artifact:
+            return False
+        content = artifact.get("content")
+        if content:
+            self._last_youtube_transcript_text = str(content)
+            self._last_youtube_transcript_path = artifact.get("path")
+            self._youtube_excerpt_cache = {}
+            if artifact.get("url"):
+                self._last_youtube_url = artifact["url"]
+            return True
+        path = artifact.get("path")
+        if not path:
+            return False
+        self._remember_youtube_transcript_from_result(f"Transcript saved: {path}")
+        if artifact.get("url"):
+            self._last_youtube_url = artifact["url"]
+        return bool(self._last_youtube_transcript_text)
+
+    def _normalize_tool_args(self, name: str, args: dict) -> dict:
+        if name != "youtube_video" or not isinstance(args, dict):
+            return args
+
+        normalized = dict(args)
+        for key in ("url", "query", "text"):
+            url = self._extract_youtube_url(str(normalized.get(key) or ""))
+            if url:
+                normalized["url"] = url
+                self._last_youtube_url = url
+                return normalized
+
+        action = str(normalized.get("action") or "").strip().lower()
+        if action in {"summarize", "transcribe", "get_info", "play"} and not self._last_youtube_url:
+            self._remember_latest_youtube_artifact()
+        if action in {"summarize", "transcribe", "get_info", "play"} and self._last_youtube_url:
+            normalized["url"] = self._last_youtube_url
+        return normalized
+
+    def _is_youtube_transcribe_request(self, text: str) -> bool:
+        lowered = (text or "").lower()
+        return any(
+            token in lowered
+            for token in ("transcribe", "transcrib", "transcript", "transcrip", "transkrib")
+        )
+
+    def _is_current_youtube_request(self, text: str) -> bool:
+        lowered = (text or "").lower()
+        has_target = any(
+            token in lowered
+            for token in (
+                "youtube", "you tube", "video", "deze", "die", "huidige",
+                "open staat", "openstaande", "open heb", "browser",
+            )
+        )
+        has_action = self._is_youtube_transcribe_request(lowered) or any(
+            token in lowered
+            for token in ("analyse", "analyze", "samenvat", "vat samen", "samen", "waar gaat")
+        )
+        return has_target and has_action
+
+    def _youtube_action_from_text(self, text: str) -> str:
+        return "transcribe" if self._is_youtube_transcribe_request(text) else "summarize"
+
+    def _is_youtube_context_request(self, text: str) -> bool:
+        lowered = (text or "").lower()
+        if any(
+            token in lowered
+            for token in (
+                "video", "youtube", "transcript", "transcrip", "transcribe",
+                "samenvat", "vat samen", "analyse", "analyze", "waar gaat",
+                "wat zegt", "wat staat", "hierin", "daarin", "die url",
+            )
+        ):
+            return True
+        if self._last_youtube_transcript_text and any(
+            token in lowered
+            for token in (
+                "einde", "laatste", "afgesloten", "afsluiting", "slot",
+                "laatst", "daar", "dat", "het", "hij", "zij",
+            )
+        ):
+            return True
+        return False
+
+    def _remember_youtube_transcript_from_result(self, result: str) -> None:
+        match = re.search(r"Transcript saved:\s*(.+)", result or "")
+        if not match:
+            return
+        path = match.group(1).strip()
+        try:
+            raw_text = Path(path).read_text(encoding="utf-8")
+        except Exception as e:
+            LOG.warning(f"Could not read saved YouTube transcript {path}: {e}")
+            return
+
+        url_match = re.search(r"^URL\s*:\s*(\S+)", raw_text, re.MULTILINE)
+        if url_match:
+            self._last_youtube_url = url_match.group(1).strip()
+
+        text = raw_text
+        marker = "-" * 50
+        if marker in text:
+            text = text.split(marker, 2)[-1].strip()
+        self._last_youtube_transcript_path = path
+        self._last_youtube_transcript_text = text
+        self._youtube_excerpt_cache = {}
+
+        if path not in self._registered_artifact_paths:
+            add_artifact(
+                getattr(self, "_memory_session_id", None),
+                kind="youtube_transcript",
+                title=None,
+                url=self._last_youtube_url,
+                path=path,
+                summary=text[:1200],
+                content=text,
+            )
+            self._registered_artifact_paths.add(path)
+
+    def _remember_generic_tool_artifacts(self, name: str, args: dict, result: str) -> None:
+        text = str(result or "")
+        try:
+            if name == "browser_control":
+                url = args.get("url")
+                if not url:
+                    match = re.search(r"https?://[^\s)>\]\"']+", text)
+                    url = match.group(0).rstrip(".,;)") if match else None
+                if url:
+                    add_artifact(
+                        self._memory_session_id,
+                        kind="browser_page",
+                        title=str(args.get("query") or args.get("action") or "Browser page"),
+                        url=str(url),
+                        summary=text[:1200],
+                    )
+
+            for key in ("file_path", "path", "destination"):
+                value = args.get(key)
+                if value:
+                    add_artifact(
+                        self._memory_session_id,
+                        kind="file",
+                        title=Path(str(value)).name,
+                        path=str(value),
+                        summary=f"{name} {args.get('action') or ''} {text[:900]}".strip(),
+                    )
+
+            for raw_path in re.findall(r"(?:(?:/Users|/tmp|/private/tmp)/[^\s,;]+)", text):
+                path = raw_path.rstrip(".,;)")
+                add_artifact(
+                    self._memory_session_id,
+                    kind="file",
+                    title=Path(path).name,
+                    path=path,
+                    summary=f"{name} result",
+                )
+        except Exception as e:
+            LOG.warning(f"Could not register generic tool artifact for {name}: {e}")
+
+    def _youtube_transcript_context_for_live(self) -> str:
+        transcript = self._last_youtube_transcript_text or ""
+        if not transcript:
+            return ""
+        excerpt = transcript[:20000]
+        suffix = "\n\n[Transcript continues in saved file.]" if len(transcript) > len(excerpt) else ""
+        return (
+            "\n[LAST YOUTUBE TRANSCRIPT CONTEXT]\n"
+            f"URL: {self._last_youtube_url or 'unknown'}\n"
+            f"Transcript file reference: {self._last_youtube_transcript_path or 'unknown'}\n"
+            "The transcript text below is loaded from Jarvis persistent memory, not from filesystem access. "
+            "Do not call filesystem/MCP tools to read the transcript file unless the user explicitly asks to open the file itself. "
+            "The user may ask follow-up voice questions about this video. "
+            "Answer from this transcript context and do not claim the URL or transcript is missing.\n\n"
+            f"{excerpt}{suffix}\n"
+            "[END LAST YOUTUBE TRANSCRIPT CONTEXT]\n"
+        )
+
+    async def _send_youtube_context_to_live(self) -> None:
+        if not self.session:
+            return
+        ctx = self._youtube_transcript_context_for_live()
+        if not ctx:
+            return
+        try:
+            await self.session.send_client_content(
+                turns={"parts": [{"text": ctx}]},
+                turn_complete=False,
+            )
+            LOG.info("Sent latest YouTube transcript context to Gemini Live session.")
+        except Exception as e:
+            LOG.warning(f"Could not send YouTube transcript context to Gemini Live: {e}")
+
+    def _youtube_transcript_context(self, query: str) -> str:
+        if not self._last_youtube_transcript_text and self._is_youtube_context_request(query):
+            self._remember_latest_youtube_artifact()
+        transcript = self._last_youtube_transcript_text or ""
+        if not transcript or not self._is_youtube_context_request(query):
+            return ""
+
+        max_chars = 30000
+        cache_key = (hash(transcript), (query or "").lower()[:240])
+        cache = getattr(self, "_youtube_excerpt_cache", {})
+        excerpt = cache.get(cache_key)
+        if excerpt is None:
+            if len(transcript) <= max_chars:
+                excerpt = transcript
+            else:
+                query_words = {
+                    w.lower()
+                    for w in re.findall(r"[A-Za-zÀ-ÿ0-9]{4,}", query or "")
+                    if w.lower() not in {"youtube", "video", "transcript", "transcribe"}
+                }
+                chunk_size = 3500
+                selected: list[str] = []
+                if query_words:
+                    best: list[tuple[int, int, str]] = []
+                    for idx, start in enumerate(range(0, len(transcript), chunk_size)):
+                        chunk = transcript[start:start + chunk_size]
+                        low = chunk.lower()
+                        score = sum(low.count(word) for word in query_words)
+                        if score > 0:
+                            best.append((score, idx, chunk))
+                            best = sorted(best, reverse=True)[:6]
+                    selected = [chunk for _, _, chunk in best]
+                if not selected:
+                    selected = [
+                        transcript[i:i + chunk_size]
+                        for i in range(0, min(len(transcript), chunk_size * 6), chunk_size)
+                    ]
+                excerpt = "\n\n[...]\n\n".join(selected)[:max_chars]
+            cache[cache_key] = excerpt
+            self._youtube_excerpt_cache = cache
+
+        path = self._last_youtube_transcript_path or "unknown"
+        url = self._last_youtube_url or "unknown"
+        return (
+            "\n\n[LAST YOUTUBE TRANSCRIPT CONTEXT]\n"
+            f"URL: {url}\n"
+            f"Transcript file reference: {path}\n"
+            "The transcript text below is loaded from Jarvis persistent memory, not from filesystem access. "
+            "Do not call filesystem/MCP tools to read the transcript file unless the user explicitly asks to open the file itself. "
+            "Use this transcript context to answer follow-up questions about the video. "
+            "If the excerpt is insufficient, say what extra part is needed.\n\n"
+            f"{excerpt}\n"
+            "[END LAST YOUTUBE TRANSCRIPT CONTEXT]\n"
+        )
+
+    def _persistent_memory_context(self, query: str) -> str:
+        rows = search_memory_sources(query, limit=5)
+        if not rows:
+            return ""
+        lines = ["\n[RELEVANT PERSISTENT MEMORY]"]
+        for row in rows:
+            source = f"{row.get('source_type')}#{row.get('source_id')}"
+            snippet = str(row.get("snippet") or "").replace("\n", " ")
+            created = row.get("created_at") or "unknown time"
+            details = ""
+            if row.get("source_type") == "message":
+                details = f"{row.get('role') or 'message'}"
+            elif row.get("source_type") == "tool_call":
+                details = f"tool={row.get('name') or 'unknown'}"
+            elif row.get("source_type") == "artifact":
+                label = row.get("title") or row.get("url") or row.get("path") or row.get("kind")
+                details = f"{row.get('kind') or 'artifact'}"
+                if label:
+                    details += f" label={label}"
+                if row.get("url"):
+                    details += f" url={row.get('url')}"
+                if row.get("path"):
+                    details += f" path={row.get('path')}"
+            lines.append(f"- {source} {created} {details}: {snippet}")
+        lines.append(
+            "Use these only as sourced prior context. If relevance is weak, ask a clarifying question."
+        )
+        lines.append("[END RELEVANT PERSISTENT MEMORY]\n")
+        return "\n".join(lines)
+
+    def _format_memory_hits(self, query: str, limit: int = 6) -> str:
+        rows = search_memory_sources(query, limit=limit)
+        if not rows:
+            return f"Ik vind geen opgeslagen geheugen over: {query}"
+
+        lines = [f"Ik vond dit in het lokale geheugen over: {query}"]
+        for idx, row in enumerate(rows, 1):
+            source_type = row.get("source_type")
+            source_id = row.get("source_id")
+            created = row.get("created_at") or "onbekende tijd"
+            snippet = " ".join(str(row.get("snippet") or "").split())
+            if len(snippet) > 260:
+                snippet = snippet[:257].rstrip() + "..."
+
+            if source_type == "message":
+                label = f"message#{source_id}, {row.get('role')}, {created}"
+            elif source_type == "tool_call":
+                label = f"tool_call#{source_id}, {row.get('name')}, {created}"
+            elif source_type == "artifact":
+                label = f"artifact#{source_id}, {row.get('kind')}, {created}"
+            else:
+                label = f"{source_type}#{source_id}, {created}"
+
+            lines.append(f"{idx}. {label}: {snippet}")
+            if row.get("url"):
+                lines.append(f"   URL: {row.get('url')}")
+            if row.get("path"):
+                lines.append(f"   Bestand: {row.get('path')}")
+        return "\n".join(lines)
+
+    def _parse_memory_source_ref(self, text: str) -> tuple[str, int] | None:
+        match = re.search(r"\b(message|bericht|tool_call|tool-call|tool|artifact|artefact)#?\s*(\d+)\b", text or "", re.IGNORECASE)
+        if not match:
+            return None
+        raw_type = match.group(1).lower()
+        source_id = int(match.group(2))
+        if raw_type == "bericht":
+            source_type = "message"
+        elif raw_type in {"tool-call", "tool"}:
+            source_type = "tool_call"
+        elif raw_type == "artefact":
+            source_type = "artifact"
+        else:
+            source_type = raw_type
+        return source_type, source_id
+
+    def _source_detail_text(self, source_type: str, source_id: int) -> str:
+        row = get_source(source_type, source_id)
+        if not row:
+            return f"Ik vind geen bron {source_type}#{source_id} in het geheugen."
+
+        lines = [f"Bron {source_type}#{source_id}"]
+        created = row.get("created_at")
+        if created:
+            lines.append(f"Datum: {created}")
+        if source_type == "message":
+            lines.append(f"Rol: {row.get('role')}")
+            content = str(row.get("content") or "")
+            lines.append(f"Tekst: {content[:1200]}")
+        elif source_type == "tool_call":
+            lines.append(f"Tool: {row.get('name')}")
+            if row.get("args_json"):
+                lines.append(f"Args: {row.get('args_json')}")
+            result = str(row.get("result_text") or "")
+            if result:
+                lines.append(f"Resultaat: {result[:1200]}")
+        elif source_type == "artifact":
+            lines.append(f"Soort: {row.get('kind')}")
+            if row.get("title"):
+                lines.append(f"Titel: {row.get('title')}")
+            if row.get("url"):
+                lines.append(f"URL: {row.get('url')}")
+            if row.get("path"):
+                lines.append(f"Bestand: {row.get('path')}")
+            summary = str(row.get("summary") or "")
+            if summary:
+                lines.append(f"Samenvatting: {summary[:1200]}")
+            content = str(row.get("content") or "")
+            if content and content != summary:
+                lines.append(f"Content: {content[:1200]}")
+        return "\n".join(lines)
+
+    def _format_source_list(self, source_type: str | None = None, kind: str | None = None, limit: int = 10) -> str:
+        rows = list_sources(source_type=source_type, kind=kind, limit=limit)
+        if not rows:
+            label = kind or source_type or "bronnen"
+            return f"Ik vind geen opgeslagen {label}."
+
+        lines = ["Laatste opgeslagen bronnen:"]
+        for row in rows:
+            st = row.get("source_type")
+            sid = row.get("source_id")
+            created = row.get("created_at") or "onbekende tijd"
+            if st == "message":
+                content = " ".join(str(row.get("content") or "").split())[:180]
+                label = f"message#{sid} {row.get('role')} {created}: {content}"
+            elif st == "tool_call":
+                result = " ".join(str(row.get("result_text") or "").split())[:160]
+                label = f"tool_call#{sid} {row.get('name')} {created}: {result}"
+            else:
+                title = row.get("title") or row.get("url") or row.get("path") or row.get("kind")
+                label = f"artifact#{sid} {row.get('kind')} {created}: {title}"
+            lines.append(f"- {label}")
+        return "\n".join(lines)
+
+    def _memory_list_request_from_text(self, text: str) -> tuple[str | None, str | None, int] | None:
+        low = (text or "").lower()
+        if not any(trigger in low for trigger in ("toon laatste", "laatste bronnen", "toon alle", "list memory", "show recent memory")):
+            return None
+
+        limit_match = re.search(r"\b(\d{1,2})\b", low)
+        limit = int(limit_match.group(1)) if limit_match else 10
+        if "bericht" in low or "message" in low:
+            return "message", None, limit
+        if "tool" in low:
+            return "tool_call", None, limit
+        if "user_note" in low or "user notes" in low or "notities" in low:
+            return "artifact", "user_note", limit
+        if "youtube" in low or "transcript" in low:
+            return "artifact", "youtube_transcript", limit
+        if "artefact" in low or "artifact" in low or "bestand" in low or "bron" in low:
+            return "artifact", None, limit
+        return None, None, limit
+
+    def _memory_source_request_from_text(self, text: str) -> tuple[str, int] | None:
+        low = (text or "").lower()
+        if not any(trigger in low for trigger in ("toon bron", "laat bron", "show source", "show memory source")):
+            return None
+        return self._parse_memory_source_ref(text)
+
+    def _memory_delete_request_from_text(self, text: str) -> tuple[str, int] | None:
+        low = (text or "").lower()
+        if not any(trigger in low for trigger in ("vergeet", "verwijder", "delete memory", "forget")):
+            return None
+        return self._parse_memory_source_ref(text)
+
+    def _memory_forget_preview_query_from_text(self, text: str) -> str | None:
+        cleaned = (text or "").strip()
+        low = cleaned.lower()
+        triggers = [
+            "vergeet alles over",
+            "verwijder alles over",
+            "delete memory about",
+            "forget everything about",
+            "forget about",
+        ]
+        for trigger in triggers:
+            if trigger in low and not self._parse_memory_source_ref(cleaned):
+                idx = low.index(trigger) + len(trigger)
+                query = cleaned[idx:].strip(" ?.:;,-")
+                return query or None
+        return None
+
+    def _format_forget_preview(self, query: str, limit: int = 8) -> str:
+        rows = search_memory_sources(query, limit=limit)
+        if not rows:
+            return f"Ik vind geen geheugenbronnen om te verwijderen over: {query}"
+
+        lines = [
+            f"Ik verwijder niets automatisch voor: {query}",
+            "Dit zijn mogelijke bronnen. Verwijder exact met bijvoorbeeld: vergeet artifact#7",
+        ]
+        for row in rows:
+            source_type = row.get("source_type")
+            source_id = row.get("source_id")
+            created = row.get("created_at") or "onbekende tijd"
+            snippet = " ".join(str(row.get("snippet") or "").split())
+            if len(snippet) > 220:
+                snippet = snippet[:217].rstrip() + "..."
+            if source_type == "message":
+                label = f"message#{source_id} {row.get('role')} {created}"
+            elif source_type == "tool_call":
+                label = f"tool_call#{source_id} {row.get('name')} {created}"
+            else:
+                label = f"artifact#{source_id} {row.get('kind')} {created}"
+            lines.append(f"- {label}: {snippet}")
+        return "\n".join(lines)
+
+    async def _answer_memory_source_request(self, source_type: str, source_id: int, speak_response: bool = False) -> None:
+        answer = self._source_detail_text(source_type, source_id)
+        LOG.info(f"🤖 Jarvis (Memory): {answer}")
+        self._log_memory_message("assistant", answer)
+        self.ui.write_log(f"Jarvis: {answer}")
+        if speak_response:
+            self.speak(answer)
+        await self._broadcast_jarvis_text(answer)
+
+    async def _answer_memory_list_request(
+        self,
+        source_type: str | None,
+        kind: str | None,
+        limit: int,
+        speak_response: bool = False,
+    ) -> None:
+        answer = self._format_source_list(source_type=source_type, kind=kind, limit=limit)
+        LOG.info(f"🤖 Jarvis (Memory): {answer}")
+        self._log_memory_message("assistant", answer)
+        self.ui.write_log(f"Jarvis: {answer}")
+        if speak_response:
+            self.speak(answer)
+        await self._broadcast_jarvis_text(answer)
+
+    async def _answer_memory_delete_request(self, source_type: str, source_id: int, speak_response: bool = False) -> None:
+        if delete_source(source_type, source_id):
+            answer = f"Verwijderd uit geheugen: {source_type}#{source_id}."
+        else:
+            answer = f"Ik kon {source_type}#{source_id} niet vinden of niet verwijderen."
+        LOG.info(f"🤖 Jarvis (Memory): {answer}")
+        self._log_memory_message("assistant", answer)
+        self.ui.write_log(f"Jarvis: {answer}")
+        if speak_response:
+            self.speak(answer)
+        await self._broadcast_jarvis_text(answer)
+
+    async def _answer_memory_forget_preview(self, query: str, speak_response: bool = False) -> None:
+        answer = self._format_forget_preview(query)
+        LOG.info(f"🤖 Jarvis (Memory): {answer}")
+        self._log_memory_message("assistant", answer)
+        self.ui.write_log(f"Jarvis: {answer}")
+        if speak_response:
+            self.speak(answer)
+        await self._broadcast_jarvis_text(answer)
+
+    def _memory_query_from_text(self, text: str) -> str | None:
+        cleaned = (text or "").strip()
+        low = cleaned.lower()
+        triggers = [
+            "wat weet je nog over",
+            "wat herinner je je over",
+            "wat herinner jij je over",
+            "zoek in je geheugen naar",
+            "zoek geheugen naar",
+            "toon geheugen over",
+            "show memory about",
+            "what do you remember about",
+            "what did i say about",
+        ]
+        for trigger in triggers:
+            if trigger in low:
+                idx = low.index(trigger) + len(trigger)
+                query = cleaned[idx:].strip(" ?.:;,-")
+                return query or "recente context"
+        if low in {"toon bronnen", "laat bronnen zien", "show memory sources", "toon geheugen"}:
+            return "recente context"
+        return None
+
+    def _explicit_memory_note_from_text(self, text: str) -> str | None:
+        cleaned = (text or "").strip()
+        low = cleaned.lower()
+        triggers = [
+            "onthoud dat",
+            "herinner dat",
+            "sla op dat",
+            "remember that",
+            "save this memory",
+        ]
+        for trigger in triggers:
+            if low.startswith(trigger):
+                note = cleaned[len(trigger):].strip(" .,:;-")
+                return note or None
+        return None
+
+    async def _remember_explicit_note(self, note: str, speak_response: bool = False) -> None:
+        artifact_id = add_artifact(
+            self._memory_session_id,
+            kind="user_note",
+            title="Explicit user memory",
+            summary=note,
+        )
+        if artifact_id:
+            answer = f"Opgeslagen in geheugen als user_note#{artifact_id}."
+        else:
+            answer = "Ik kon dit niet opslaan in het geheugen."
+        LOG.info(f"🤖 Jarvis (Memory): {answer}")
+        self._log_memory_message("assistant", answer)
+        self.ui.write_log(f"Jarvis: {answer}")
+        if speak_response:
+            self.speak(answer)
+        await self._broadcast_jarvis_text(answer)
+
+    async def _answer_memory_query(self, query: str, speak_response: bool = False) -> None:
+        if query == "recente context":
+            answer = recent_context(limit=12, max_chars=3500) or "Er staat nog geen recente context in het geheugen."
+        else:
+            answer = self._format_memory_hits(query)
+        LOG.info(f"🤖 Jarvis (Memory): {answer}")
+        self._log_memory_message("assistant", answer)
+        self.ui.write_log(f"Jarvis: {answer}")
+        if speak_response:
+            self.speak(answer)
+        await self._broadcast_jarvis_text(answer)
+
+    async def _handle_memory_command(self, text: str, speak_response: bool = False) -> bool:
+        explicit_note = self._explicit_memory_note_from_text(text)
+        if explicit_note:
+            await self._remember_explicit_note(explicit_note, speak_response=speak_response)
+            return True
+
+        source_request = self._memory_source_request_from_text(text)
+        if source_request:
+            await self._answer_memory_source_request(*source_request, speak_response=speak_response)
+            return True
+
+        list_request = self._memory_list_request_from_text(text)
+        if list_request:
+            await self._answer_memory_list_request(*list_request, speak_response=speak_response)
+            return True
+
+        forget_preview = self._memory_forget_preview_query_from_text(text)
+        if forget_preview:
+            await self._answer_memory_forget_preview(forget_preview, speak_response=speak_response)
+            return True
+
+        delete_request = self._memory_delete_request_from_text(text)
+        if delete_request:
+            await self._answer_memory_delete_request(*delete_request, speak_response=speak_response)
+            return True
+
+        memory_query = self._memory_query_from_text(text)
+        if memory_query:
+            await self._answer_memory_query(memory_query, speak_response=speak_response)
+            return True
+
+        return False
+
+    def _recent_persistent_context(self) -> str:
+        ctx = recent_context(limit=10, max_chars=2500)
+        if not ctx:
+            return ""
+        return (
+            ctx
+            + "\nUse this only for continuity and source-grounded recall. "
+            "Fresh user instructions override old memory.\n"
+        )
+
+    async def _run_direct_youtube_transcribe(self, url: str) -> str:
+        fc = SimpleNamespace(
+            id="direct_youtube_transcribe",
+            name="youtube_video",
+            args={"action": "transcribe", "url": url, "save": True},
+        )
+        fr = await self._execute_tool(fc)
+        response = getattr(fr, "response", None) or {}
+        result = str(response.get("result", str(response))).strip()
+        self._remember_youtube_transcript_from_result(result)
+        await self._send_youtube_context_to_live()
+        return result
+
+    async def _run_current_youtube_action(self, action: str) -> str:
+        fc = SimpleNamespace(
+            id=f"direct_current_youtube_{action}",
+            name="youtube_video",
+            args={"action": action, "save": True},
+        )
+        fr = await self._execute_tool(fc)
+        response = getattr(fr, "response", None) or {}
+        result = str(response.get("result", str(response))).strip()
+        if action == "transcribe":
+            self._remember_youtube_transcript_from_result(result)
+            await self._send_youtube_context_to_live()
+        return result
+
+    async def _handle_voice_youtube_shortcut(self, text: str) -> bool:
+        if not self._is_current_youtube_request(text):
+            return False
+        action = self._youtube_action_from_text(text)
+        try:
+            result = await self._run_current_youtube_action(action)
+            if action == "transcribe":
+                spoken = (
+                    "Ik heb de openstaande YouTube-video getranscribeerd, sir. "
+                    "De volledige transcriptie is opgeslagen en ik kan er nu vragen over beantwoorden."
+                )
+            else:
+                spoken = result[:1800]
+            LOG.info(f"🤖 Jarvis shortcut: {spoken}")
+            self.ui.write_log(f"Jarvis: {spoken}")
+            self.speak(spoken)
+        except Exception as e:
+            LOG.error(f"❌ Current YouTube shortcut failed: {e}\n{traceback.format_exc()}")
+            self.speak(f"Het verwerken van de openstaande YouTube-video is mislukt, sir: {e}")
+        return True
+
+    async def _handle_ollama_text_command(self, text: str, source: str = "UI") -> None:
+        text = (text or "").strip()
+        if not text:
+            return
+        self._remember_youtube_url(text)
+
+        LOG.info(f"🗣️  You ({source}/Ollama): {text}")
+        self._log_memory_message("user", text)
+        if source != "UI":
+            self.ui.write_log(f"You: {text}")
+        if self._dashboard and source != "UI":
+            await self._dashboard.broadcast({
+                "type": "log", "speaker": "user",
+                "text": text,
+                "ts": datetime.now().isoformat(),
+            })
+
+        self.ui.set_state("THINKING")
+        try:
+            if await self._handle_memory_command(text):
+                return
+        except Exception as e:
+            LOG.error(f"❌ Memory command failed: {e}\n{traceback.format_exc()}")
+            self.ui.write_log(f"ERR: Memory command — {str(e)[:160]}")
+            return
+
+        if self._is_current_youtube_request(text) and not self._extract_youtube_url(text):
+            try:
+                action = self._youtube_action_from_text(text)
+                answer = await self._run_current_youtube_action(action)
+                LOG.info(f"🤖 Jarvis (Ollama): {answer}")
+                self._log_memory_message("assistant", answer)
+                self.ui.write_log(f"Jarvis: {answer}")
+                if self._dashboard:
+                    await self._dashboard.broadcast({
+                        "type": "log", "speaker": "jarvis",
+                        "text": answer,
+                        "ts": datetime.now().isoformat(),
+                    })
+            except Exception as e:
+                LOG.error(f"❌ Current YouTube text shortcut failed: {e}\n{traceback.format_exc()}")
+                self.ui.write_log(f"ERR: YouTube current video — {str(e)[:160]}")
+            finally:
+                if not self.ui.muted:
+                    self.ui.set_state("LISTENING")
+            return
+
+        if self._is_youtube_transcribe_request(text) and self._last_youtube_url:
+            try:
+                answer = await self._run_direct_youtube_transcribe(self._last_youtube_url)
+                LOG.info(f"🤖 Jarvis (Ollama): {answer}")
+                self._log_memory_message("assistant", answer)
+                self.ui.write_log(f"Jarvis: {answer}")
+                if self._dashboard:
+                    await self._dashboard.broadcast({
+                        "type": "log", "speaker": "jarvis",
+                        "text": answer,
+                        "ts": datetime.now().isoformat(),
+                    })
+            except Exception as e:
+                LOG.error(f"❌ Direct YouTube transcribe failed: {e}\n{traceback.format_exc()}")
+                self.ui.write_log(f"ERR: YouTube transcribe — {str(e)[:160]}")
+            finally:
+                if not self.ui.muted:
+                    self.ui.set_state("LISTENING")
+            return
+
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    self._text_system_prompt()
+                    + self._youtube_transcript_context(text)
+                    + self._persistent_memory_context(text)
+                ),
+            },
+            {"role": "user", "content": text},
+        ]
+        tools = self._ollama_tools()
+
+        try:
+            answer = ""
+            for _ in range(6):
+                result = await asyncio.to_thread(call_llm, messages, tools, 240)
+                answer = result.get("content") or ""
+                tool_calls = result.get("tool_calls") or []
+                if not tool_calls:
+                    break
+
+                messages.append({
+                    "role": "assistant",
+                    "content": answer,
+                    "tool_calls": tool_calls,
+                })
+                for tc in tool_calls:
+                    fn = tc.get("function", {})
+                    name = fn.get("name", "")
+                    args = fn.get("arguments") or {}
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except json.JSONDecodeError:
+                            args = {}
+                    args = self._normalize_tool_args(name, args)
+                    fc = SimpleNamespace(
+                        id=tc.get("id", name),
+                        name=name,
+                        args=args,
+                    )
+                    fr = await self._execute_tool(fc)
+                    response = getattr(fr, "response", None) or {}
+                    tool_result = response.get("result", str(response))
+                    if name == "youtube_video" and str(args.get("action") or "").lower() == "transcribe":
+                        self._remember_youtube_transcript_from_result(str(tool_result))
+                        await self._send_youtube_context_to_live()
+                    if name == "youtube_video" and str(args.get("action") or "").lower() in {"summarize", "transcribe"}:
+                        answer = str(tool_result).strip()
+                        tool_calls = []
+                        break
+                    messages.append({
+                        "role": "tool",
+                        "content": str(tool_result),
+                        "tool_name": name,
+                    })
+                if answer and not tool_calls:
+                    break
+
+            answer = (answer or "").strip()
+            if not answer:
+                answer = "Sir, I completed the request."
+
+            LOG.info(f"🤖 Jarvis (Ollama): {answer}")
+            self._log_memory_message("assistant", answer)
+            self.ui.write_log(f"Jarvis: {answer}")
+            if self._dashboard:
+                await self._dashboard.broadcast({
+                    "type": "log", "speaker": "jarvis",
+                    "text": answer,
+                    "ts": datetime.now().isoformat(),
+                })
+        except Exception as e:
+            LOG.error(f"❌ Ollama text chat failed: {e}\n{traceback.format_exc()}")
+            self.ui.write_log(f"ERR: Ollama chat — {str(e)[:160]}")
+        finally:
+            if not self.ui.muted:
+                self.ui.set_state("LISTENING")
+
     async def _execute_tool(self, fc) -> types.FunctionResponse:
         name = fc.name
         args = dict(fc.args or {})
+        args = self._normalize_tool_args(name, args)
 
-        print(f"[JARVIS] 🔧 {name}  {args}")
+        LOG.info(f"🔧 {name}  {args}")
+        self.ui.write_log(f"TOOL: {name} {args}")
         self.ui.set_state("THINKING")
+
+        # MCP tools (prefixed mcp__<server>__<tool>) are routed to their server.
+        if self.mcp.owns(name):
+            try:
+                result = await self.mcp.call(name, args)
+            except Exception as e:
+                result = f"MCP tool '{name}' failed: {e}"
+                LOG.error(f"❌ {name} failed: {e}\n{traceback.format_exc()}")
+            if not self.ui.muted:
+                self.ui.set_state("LISTENING")
+            add_tool_call(self._memory_session_id, name, args, str(result))
+            LOG.info(f"📤 {name} → {str(result)[:80]}")
+            return types.FunctionResponse(
+                id=fc.id, name=name, response={"result": result}
+            )
 
         if name == "save_memory":
             category = args.get("category", "notes")
@@ -596,7 +1671,7 @@ class JarvisLive:
             value    = args.get("value", "")
             if key and value:
                 update_memory({category: {key: {"value": value}}})
-                print(f"[Memory] 💾 save_memory: {category}/{key} = {value}")
+                LOG.info(f"💾 save_memory: {category}/{key} = {value}")
             if not self.ui.muted:
                 self.ui.set_state("LISTENING")
             return types.FunctionResponse(
@@ -664,6 +1739,11 @@ class JarvisLive:
             elif name == "web_search":
                 r = await loop.run_in_executor(None, lambda: web_search_action(parameters=args, player=self.ui))
                 result = r or "Done."
+
+            elif name == "cgm_reader":
+                r = await loop.run_in_executor(None, lambda: cgm_reader(parameters=args, player=self.ui))
+                result = r or "Done."
+
             elif name == "file_processor":
                 if not args.get("file_path") and self.ui.current_file:
                     args["file_path"] = self.ui.current_file
@@ -699,13 +1779,37 @@ class JarvisLive:
 
         except Exception as e:
             result = f"Tool '{name}' failed: {e}"
-            traceback.print_exc()
+            LOG.error(f"❌ {name} failed: {e}\n{traceback.format_exc()}")
             self.speak_error(name, e)
 
         if not self.ui.muted:
             self.ui.set_state("LISTENING")
 
-        print(f"[JARVIS] 📤 {name} → {str(result)[:80]}")
+        add_tool_call(self._memory_session_id, name, args, str(result))
+        if name == "youtube_video" and str(args.get("action") or "").lower() == "transcribe":
+            artifact = parse_youtube_transcript_result(str(result))
+            if artifact:
+                transcript_content = None
+                if artifact.get("path"):
+                    try:
+                        raw_text = Path(str(artifact.get("path"))).read_text(encoding="utf-8")
+                        marker = "-" * 50
+                        transcript_content = raw_text.split(marker, 2)[-1].strip() if marker in raw_text else raw_text
+                    except Exception as e:
+                        LOG.warning(f"Could not read transcript for DB content: {e}")
+                add_artifact(
+                    self._memory_session_id,
+                    kind="youtube_transcript",
+                    title=artifact.get("title"),
+                    url=artifact.get("url") or args.get("url") or self._last_youtube_url,
+                    path=artifact.get("path"),
+                    summary=(transcript_content or str(result))[:1200],
+                    content=transcript_content,
+                )
+        elif name in {"browser_control", "file_controller", "file_processor", "screen_process", "code_helper", "dev_agent"}:
+            self._remember_generic_tool_artifacts(name, args, str(result))
+
+        LOG.info(f"📤 {name} → {str(result)[:80]}")
         return types.FunctionResponse(
             id=fc.id, name=name,
             response={"result": result}
@@ -742,7 +1846,7 @@ class JarvisLive:
                 while True:
                     await asyncio.sleep(0.1)
         except Exception as e:
-            print(f"[JARVIS] ❌ Mic: {e}")
+            LOG.error(f"❌ Mic: {e}")
             raise
 
     async def _receive_audio(self):
@@ -777,6 +1881,8 @@ class JarvisLive:
 
                             full_in = " ".join(in_buf).strip()
                             if full_in:
+                                LOG.info(f"🗣️  You: {full_in}")
+                                self._log_memory_message("user", full_in)
                                 self.ui.write_log(f"You: {full_in}")
                                 if self._dashboard:
                                     asyncio.create_task(self._dashboard.broadcast({
@@ -784,10 +1890,24 @@ class JarvisLive:
                                         "text": full_in,
                                         "ts": datetime.now().isoformat(),
                                     }))
+                                try:
+                                    handled_memory = await self._handle_memory_command(full_in, speak_response=True)
+                                except Exception as e:
+                                    handled_memory = False
+                                    LOG.error(f"❌ Voice memory command failed: {e}\n{traceback.format_exc()}")
+                                    self.ui.write_log(f"ERR: Voice memory — {str(e)[:160]}")
+                                if handled_memory:
+                                    in_buf = []
+                                    out_buf = []
+                                    continue
+                                if self._is_current_youtube_request(full_in):
+                                    asyncio.create_task(self._handle_voice_youtube_shortcut(full_in))
                             in_buf = []
 
                             full_out = " ".join(out_buf).strip()
                             if full_out:
+                                LOG.info(f"🤖 Jarvis: {full_out}")
+                                self._log_memory_message("assistant", full_out)
                                 self.ui.write_log(f"Jarvis: {full_out}")
                                 if self._dashboard:
                                     asyncio.create_task(self._dashboard.broadcast({
@@ -800,15 +1920,17 @@ class JarvisLive:
                     if response.tool_call:
                         fn_responses = []
                         for fc in response.tool_call.function_calls:
-                            print(f"[JARVIS] 📞 {fc.name}")
+                            LOG.info(f"📞 {fc.name}")
                             fr = await self._execute_tool(fc)
                             fn_responses.append(fr)
                         await self.session.send_tool_response(
                             function_responses=fn_responses
                         )
         except Exception as e:
-            print(f"[JARVIS] ❌ Recv: {e}")
-            traceback.print_exc()
+            if _is_live_deadline_error(e):
+                LOG.warning("Live session deadline expired; reconnecting.")
+                raise LiveSessionExpired(str(e)) from None
+            LOG.error(f"❌ Session error: {e}\n{traceback.format_exc()}")
             raise
 
     async def _play_audio(self):
@@ -841,7 +1963,7 @@ class JarvisLive:
                 self.set_speaking(True)
                 await asyncio.to_thread(stream.write, chunk)
         except Exception as e:
-            print(f"[JARVIS] ❌ Play: {e}")
+            LOG.error(f"❌ Play: {e}")
             raise
         finally:
             self.set_speaking(False)
@@ -881,23 +2003,22 @@ class JarvisLive:
                 )
                 if not text:
                     continue
-                # Wait up to 8s for session to become ready after a wake
-                for _ in range(80):
-                    if self.session:
-                        break
-                    await asyncio.sleep(0.1)
-                if self.session:
-                    await self.session.send_client_content(
-                        turns={"parts": [{"text": text}]},
-                        turn_complete=True,
-                    )
-                    self.ui.write_log(f"[Web]: {text}")
+                if self._text_chat_provider() == "ollama":
+                    await self._handle_ollama_text_command(text, source="Web")
                 else:
-                    print(f"[Dashboard] Dropped command (no session): {text}")
+                    # Wait up to 8s for Gemini Live session to become ready after a wake.
+                    for _ in range(80):
+                        if self.session:
+                            break
+                        await asyncio.sleep(0.1)
+                    if self.session:
+                        await self._handle_gemini_text_command(text, source="Web")
+                    else:
+                        LOG.warning(f"Dashboard dropped command (no session): {text}")
             except asyncio.TimeoutError:
                 pass
             except Exception as e:
-                print(f"[Dashboard] Command error: {e}")
+                LOG.error(f"Dashboard command error: {e}")
                 await asyncio.sleep(0.5)
 
     # ── main loop ───────────────────────────────────────────────────────────
@@ -910,6 +2031,12 @@ class JarvisLive:
             http_options={"api_version": "v1beta"}
         )
 
+        # Start MCP servers once; tools persist across Live reconnects.
+        try:
+            await self.mcp.start()
+        except Exception as e:
+            LOG.error(f"❌ MCP startup failed: {e}")
+
         # Start dashboard (optional — needs: pip install fastapi "uvicorn[standard]" cryptography)
         try:
             from dashboard.server import DashboardServer
@@ -919,12 +2046,12 @@ class JarvisLive:
             # Runs for the whole lifetime, not just inside an active session
             asyncio.create_task(self._process_dashboard_commands())
         except Exception as e:
-            print(f"[Dashboard] Disabled: {e}")
+            LOG.warning(f"Dashboard disabled: {e}")
             self._dashboard = None
 
         while True:
             try:
-                print("[JARVIS] Connecting...")
+                LOG.info("Connecting...")
                 self.ui.set_state("THINKING")
                 config = self._build_config()
 
@@ -937,7 +2064,7 @@ class JarvisLive:
                     self.out_queue        = asyncio.Queue(maxsize=200)
                     self._turn_done_event = asyncio.Event()
 
-                    print("[JARVIS] Connected.")
+                    LOG.info("✅ Connected — JARVIS online.")
                     self.ui.set_state("LISTENING")
                     self.ui.write_log("SYS: JARVIS online.")
 
@@ -951,9 +2078,12 @@ class JarvisLive:
                     if self._dashboard:
                         tg.create_task(self._relay_phone_audio())
 
-            except Exception as e:
-                print(f"[JARVIS] Error: {e}")
-                traceback.print_exc()
+            except* LiveSessionExpired as eg:
+                first = eg.exceptions[0] if eg.exceptions else "deadline expired"
+                LOG.warning(f"Session expired, reconnecting: {first}")
+            except* Exception as eg:
+                LOG.error(f"❌ Connection/session error: {eg}\n"
+                          f"{''.join(traceback.format_exception(eg))}")
             finally:
                 self.session = None
 
@@ -963,7 +2093,7 @@ class JarvisLive:
             if self._dashboard:
                 await self._dashboard.broadcast({"type": "status", "state": "sleeping"})
 
-            print("[JARVIS] Reconnecting in 3s...")
+            LOG.info("Reconnecting in 3s...")
             await asyncio.sleep(3)
 
 def main():

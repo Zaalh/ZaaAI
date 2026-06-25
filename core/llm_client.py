@@ -156,7 +156,12 @@ def warmup_model(system_prompt: str | None = None) -> bool:
             "max_tokens": 1,
         }
         try:
-            resp = requests.post(f"{url}/v1/chat/completions", json=payload, timeout=180)
+            resp = requests.post(
+                f"{url}/v1/chat/completions",
+                json=payload,
+                headers=_llm_headers(),
+                timeout=180,
+            )
             resp.raise_for_status()
             print(f"[LLM] '{model}' ready (OpenAI-compatible server).")
             return True
@@ -175,7 +180,12 @@ def warmup_model(system_prompt: str | None = None) -> bool:
         "options":    {"num_predict": 1, "num_gpu": 99},
     }
     try:
-        resp = requests.post(f"{url}/api/chat", json=payload, timeout=180)
+        resp = requests.post(
+            f"{url}/api/chat",
+            json=payload,
+            headers=_llm_headers(),
+            timeout=180,
+        )
         resp.raise_for_status()
         print(f"[LLM] '{model}' loaded and KV cache primed.")
         return True
@@ -226,6 +236,17 @@ def get_llm_settings() -> tuple[str, str]:
     return url, model
 
 
+def _llm_headers() -> dict:
+    """Optional auth headers for hosted Ollama/OpenAI-compatible endpoints."""
+    cfg = _load_config()
+    token = (
+        cfg.get("llm_api_key")
+        or cfg.get("ollama_api_key")
+        or cfg.get("ollama_cloud_api_key")
+    )
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
 def call_llm(
     messages: list,
     tools:    list | None = None,
@@ -246,13 +267,13 @@ def call_llm(
             "model":      model,
             "messages":   messages,
             "stream":     False,
-            "max_tokens": 150,
+            "max_tokens": 600,
         }
         if tools:
             payload["tools"]       = tools
             payload["tool_choice"] = "auto"
         try:
-            resp = requests.post(endpoint, json=payload, timeout=timeout)
+            resp = requests.post(endpoint, json=payload, headers=_llm_headers(), timeout=timeout)
             resp.raise_for_status()
             choice = resp.json().get("choices", [{}])[0]
             msg    = choice.get("message", {})
@@ -286,13 +307,13 @@ def call_llm(
         "messages":   messages,
         "stream":     False,
         "keep_alive": -1,
-        "options":    {"num_predict": 150, "num_gpu": 99},
+        "options":    {"num_predict": 600, "num_gpu": 99},
     }
     if tools:
         payload["tools"] = tools
 
     try:
-        resp = requests.post(endpoint, json=payload, timeout=timeout)
+        resp = requests.post(endpoint, json=payload, headers=_llm_headers(), timeout=timeout)
         resp.raise_for_status()
         data = resp.json()
         msg  = data.get("message", {})
@@ -304,7 +325,7 @@ def call_llm(
         print(f"[LLM] ConnectionError — trying to restart Ollama… ({e})")
         if ensure_ollama_running():
             try:
-                resp = requests.post(endpoint, json=payload, timeout=timeout)
+                resp = requests.post(endpoint, json=payload, headers=_llm_headers(), timeout=timeout)
                 resp.raise_for_status()
                 data = resp.json()
                 msg  = data.get("message", {})
@@ -333,6 +354,7 @@ def call_llm_text(
     system:  str | None = None,
     model:   str | None = None,
     timeout: int = 120,
+    num_predict: int = 600,
 ) -> str:
     """
     Simple text-only generation (no tools).
@@ -347,16 +369,22 @@ def call_llm_text(
         messages.append({"role": "system", "content": system})
     messages.append({"role": "user", "content": prompt})
 
-    payload = {"model": m, "messages": messages, "stream": False, "keep_alive": -1, "options": {"num_predict": 600}}
+    payload = {
+        "model":      m,
+        "messages":   messages,
+        "stream":     False,
+        "keep_alive": -1,
+        "options":    {"num_predict": num_predict},
+    }
 
     try:
-        resp = requests.post(endpoint, json=payload, timeout=timeout)
+        resp = requests.post(endpoint, json=payload, headers=_llm_headers(), timeout=timeout)
         resp.raise_for_status()
         return (resp.json().get("message", {}).get("content") or "").strip()
     except requests.exceptions.ConnectionError:
         if ensure_ollama_running():
             try:
-                resp = requests.post(endpoint, json=payload, timeout=timeout)
+                resp = requests.post(endpoint, json=payload, headers=_llm_headers(), timeout=timeout)
                 resp.raise_for_status()
                 return (resp.json().get("message", {}).get("content") or "").strip()
             except Exception:
@@ -394,7 +422,13 @@ def _stream_openai(
         payload["tool_choice"] = "auto"
 
     try:
-        with requests.post(endpoint, json=payload, timeout=timeout, stream=True) as resp:
+        with requests.post(
+            endpoint,
+            json=payload,
+            headers=_llm_headers(),
+            timeout=timeout,
+            stream=True,
+        ) as resp:
             resp.raise_for_status()
             full_content = ""
             buf          = ""
@@ -521,7 +555,13 @@ def call_llm_stream(
         payload["tools"] = tools
 
     def _do_stream() -> Generator[dict, None, None]:
-        with requests.post(endpoint, json=payload, timeout=timeout, stream=True) as resp:
+        with requests.post(
+            endpoint,
+            json=payload,
+            headers=_llm_headers(),
+            timeout=timeout,
+            stream=True,
+        ) as resp:
             resp.raise_for_status()
             full_content = ""
             tool_calls:  list = []

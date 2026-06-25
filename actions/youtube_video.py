@@ -55,11 +55,26 @@ HEADERS = {
 }
 
 _YT_VIDEO_FILTER = "EgIQAQ%3D%3D"
+_TRANSCRIPT_TIMEOUT = (10, 30)
+
+
+class _TimeoutSession(requests.Session if _REQUESTS_OK else object):
+    def request(self, method, url, **kwargs):
+        kwargs.setdefault("timeout", _TRANSCRIPT_TIMEOUT)
+        return super().request(method, url, **kwargs)
 
 
 def _get_api_key() -> str:
     with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
         return json.load(f)["gemini_api_key"]
+
+
+def _load_api_config() -> dict:
+    try:
+        with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
 
 
 def _open_url(url: str) -> None:
@@ -116,6 +131,43 @@ def _is_valid_youtube_url(url: str) -> bool:
     return bool(re.search(r"(youtube\.com|youtu\.be)", url or ""))
 
 
+def _first_youtube_url(value: str) -> str | None:
+    if not value:
+        return None
+    match = re.search(r"https?://(?:www\.)?(?:youtube\.com|youtu\.be)/[^\s]+", value)
+    return match.group(0).rstrip(".,;)")
+
+
+def _get_current_browser_youtube_url() -> str | None:
+    try:
+        from actions.browser_control import browser_control
+
+        current_url = browser_control(
+            {"action": "get_url", "browser": "chrome", "current_window": True}
+        )
+    except Exception as e:
+        print(f"[YouTube] ⚠️ Could not read current browser URL: {e}")
+        return None
+
+    url = _first_youtube_url(current_url or "")
+    if url and _is_valid_youtube_url(url):
+        return url
+    return None
+
+
+def _resolve_video_url(parameters: dict, *, ask: bool = True) -> str | None:
+    for key in ("url", "query", "text"):
+        url = _first_youtube_url(str(parameters.get(key) or ""))
+        if url:
+            return url
+
+    url = _get_current_browser_youtube_url()
+    if url:
+        return url
+
+    return _ask_for_url("Please paste the YouTube video URL:") if ask else None
+
+
 def _ask_for_url(prompt_text: str = "YouTube video URL:") -> str | None:
     try:
         import tkinter as tk
@@ -137,10 +189,11 @@ def _get_transcript(video_id: str) -> str | None:
     if not _TRANSCRIPT_OK:
         return None
     try:
-        transcript_list = YouTubeTranscriptApi.list_transcripts(video_id)
+        api = YouTubeTranscriptApi(http_client=_TimeoutSession() if _REQUESTS_OK else None)
+        transcript_list = api.list(video_id)
         transcript      = None
 
-        lang_priority = ["en", "tr", "de", "fr", "es", "it", "pt", "ru", "ja", "ko", "ar", "zh"]
+        lang_priority = ["nl", "en", "tr", "de", "fr", "es", "it", "pt", "ru", "ja", "ko", "ar", "zh"]
 
         try:
             transcript = transcript_list.find_manually_created_transcript(lang_priority)
@@ -159,7 +212,13 @@ def _get_transcript(video_id: str) -> str | None:
             return None
 
         fetched = transcript.fetch()
-        return " ".join(entry["text"] for entry in fetched)
+        lines = []
+        for entry in fetched:
+            if hasattr(entry, "text"):
+                lines.append(entry.text)
+            else:
+                lines.append(entry["text"])
+        return " ".join(lines)
 
     except Exception as e:
         print(f"[YouTube] ⚠️ Transcript fetch failed: {e}")
@@ -189,6 +248,46 @@ def _summarize_with_gemini(transcript: str, video_url: str) -> str:
     return response.text.strip()
 
 
+def _summarize_with_ollama(transcript: str, video_url: str) -> str:
+    from core.llm_client import call_llm_text, get_llm_settings
+
+    cfg = _load_api_config()
+    _, default_model = get_llm_settings()
+    model = cfg.get("youtube_summary_model") or default_model
+    max_chars = 80000
+    truncated = transcript[:max_chars] + ("..." if len(transcript) > max_chars else "")
+    system = (
+        "You are JARVIS, an AI assistant. "
+        "Summarize YouTube video transcripts clearly and concisely. "
+        "Structure: 1-sentence overview, then 3-5 key points. "
+        "Be direct. Address the user as 'sir'. "
+        "Match the language of the transcript."
+    )
+    prompt = (
+        f"Summarize this YouTube video transcript.\n\n"
+        f"URL: {video_url}\n\n"
+        f"Transcript:\n{truncated}"
+    )
+    summary = call_llm_text(
+        prompt=prompt,
+        system=system,
+        model=model,
+        timeout=240,
+        num_predict=900,
+    )
+    if not summary:
+        raise RuntimeError("Ollama returned an empty summary.")
+    return summary
+
+
+def _summarize_transcript(transcript: str, video_url: str) -> str:
+    try:
+        return _summarize_with_gemini(transcript, video_url)
+    except Exception as e:
+        print(f"[YouTube] ⚠️ Gemini summary failed, falling back to Ollama Cloud: {e}")
+        return _summarize_with_ollama(transcript, video_url)
+
+
 def _save_summary(content: str, video_url: str) -> str:
     ts       = datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = f"youtube_summary_{ts}.txt"
@@ -215,6 +314,32 @@ def _save_summary(content: str, video_url: str) -> str:
     except Exception as e:
         print(f"[YouTube] ⚠️ Could not open text editor: {e}")
 
+    return str(filepath)
+
+
+def _save_transcript(content: str, video_url: str) -> str:
+    ts       = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"youtube_transcript_{ts}.txt"
+    desktop  = Path.home() / "Desktop"
+    try:
+        desktop.mkdir(parents=True, exist_ok=True)
+        test_path = desktop / ".jarvis_write_test"
+        test_path.write_text("", encoding="utf-8")
+        test_path.unlink(missing_ok=True)
+        filepath = desktop / filename
+    except Exception:
+        out_dir = BASE_DIR / "outputs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        filepath = out_dir / filename
+
+    header = (
+        f"JARVIS - YouTube Transcript\n"
+        f"{'-' * 50}\n"
+        f"URL    : {video_url}\n"
+        f"Date   : {datetime.now().strftime('%Y-%m-%d %H:%M')}\n"
+        f"{'-' * 50}\n\n"
+    )
+    filepath.write_text(header + content, encoding="utf-8")
     return str(filepath)
 
 
@@ -278,6 +403,14 @@ def _scrape_trending(region: str = "TR", max_results: int = 8) -> list[dict]:
         return []
 
 def _handle_play(parameters: dict, player) -> str:
+    url = _resolve_video_url(parameters, ask=False)
+    if url:
+        if player:
+            player.write_log(f"[YouTube] Opening exact URL: {url}")
+        print(f"[YouTube] ▶️ Opening exact URL: {url}")
+        _open_url(url)
+        return f"Opened YouTube video: {url}"
+
     query = parameters.get("query", "").strip()
     if not query:
         return "Please tell me what you'd like to watch, sir."
@@ -308,7 +441,7 @@ def _handle_summarize(parameters: dict, player, speak) -> str:
     if not _TRANSCRIPT_OK:
         return "youtube-transcript-api is not installed. Run: pip install youtube-transcript-api"
 
-    url = _ask_for_url("Please paste the YouTube video URL:")
+    url = _resolve_video_url(parameters, ask=True)
     if not url:
         return "No URL provided, sir. Summary cancelled."
     if not _is_valid_youtube_url(url):
@@ -331,7 +464,7 @@ def _handle_summarize(parameters: dict, player, speak) -> str:
         speak("Transcript retrieved. Generating summary now.")
 
     try:
-        summary = _summarize_with_gemini(transcript, url)
+        summary = _summarize_transcript(transcript, url)
     except Exception as e:
         return f"Summary generation failed, sir: {e}"
 
@@ -345,10 +478,40 @@ def _handle_summarize(parameters: dict, player, speak) -> str:
     return summary
 
 
-def _handle_get_info(parameters: dict, player, speak) -> str:
-    url = parameters.get("url", "").strip()
+def _handle_transcribe(parameters: dict, player, speak) -> str:
+    if not _TRANSCRIPT_OK:
+        return "youtube-transcript-api is not installed. Run: pip install youtube-transcript-api"
+
+    url = _resolve_video_url(parameters, ask=True)
     if not url:
-        url = _ask_for_url("Please paste the YouTube video URL:")
+        return "No URL provided, sir. Transcript cancelled."
+    if not _is_valid_youtube_url(url):
+        return "That doesn't appear to be a valid YouTube URL, sir."
+
+    video_id = _extract_video_id(url)
+    if not video_id:
+        return "Could not extract video ID from that URL, sir."
+
+    if player:
+        player.write_log(f"[YouTube] Transcribing: {url}")
+    if speak:
+        speak("Fetching the transcript now, sir. One moment.")
+
+    transcript = _get_transcript(video_id)
+    if not transcript:
+        return "I couldn't retrieve a transcript for that video, sir."
+
+    saved_path = _save_transcript(transcript, url)
+    preview = transcript[:2500].strip()
+    suffix = "\n\n[Transcript is longer; full transcript saved to Desktop.]" if len(transcript) > len(preview) else ""
+    return (
+        f"Transcript saved: {saved_path}\n\n"
+        f"Preview:\n{preview}{suffix}"
+    )
+
+
+def _handle_get_info(parameters: dict, player, speak) -> str:
+    url = _resolve_video_url(parameters, ask=True)
     if not url or not _is_valid_youtube_url(url):
         return "Please provide a valid YouTube URL, sir."
 
@@ -402,6 +565,7 @@ def _handle_trending(parameters: dict, player, speak) -> str:
 _ACTION_MAP = {
     "play":      _handle_play,
     "summarize": _handle_summarize,
+    "transcribe": _handle_transcribe,
     "get_info":  _handle_get_info,
     "trending":  _handle_trending,
 }
@@ -425,7 +589,7 @@ def youtube_video(
     if handler is None:
         return (
             f"Unknown YouTube action: '{action}'. "
-            "Available: play, summarize, get_info, trending."
+            "Available: play, summarize, transcribe, get_info, trending."
         )
 
     try:

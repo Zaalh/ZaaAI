@@ -198,9 +198,37 @@ def maximize_window():
         except Exception:
             pyautogui.hotkey("super", "up")
 
+def _snap_mac(side: str):
+    """Resize the frontmost window to the left or right half of the screen.
+
+    Uses AppleScript (Accessibility) instead of the Sequoia tiling shortcut so
+    it works regardless of tiling settings, remapped shortcuts, or macOS version.
+    """
+    script = f'''
+    tell application "Finder" to set b to bounds of window of desktop
+    set screenW to item 3 of b
+    set screenH to item 4 of b
+    set halfW to (screenW / 2) as integer
+    if "{side}" is "right" then
+        set startX to halfW
+    else
+        set startX to 0
+    end if
+    tell application "System Events"
+        set frontApp to first application process whose frontmost is true
+        set frontWin to first window of frontApp
+        set position of frontWin to {{startX, 0}}
+        set size of frontWin to {{halfW, screenH}}
+    end tell
+    '''
+    subprocess.run(["osascript", "-e", script], capture_output=True)
+
+
 def snap_left():
     if _OS == "Windows":
         pyautogui.hotkey("win", "left")
+    elif _OS == "Darwin":
+        _snap_mac("left")
     elif _OS == "Linux":
         try:
             subprocess.run(["wmctrl", "-r", ":ACTIVE:", "-e", "0,0,0,960,1080"],
@@ -211,6 +239,8 @@ def snap_left():
 def snap_right():
     if _OS == "Windows":
         pyautogui.hotkey("win", "right")
+    elif _OS == "Darwin":
+        _snap_mac("right")
     elif _OS == "Linux":
         try:
             subprocess.run(["wmctrl", "-r", ":ACTIVE:", "-e", "0,960,0,960,1080"],
@@ -223,7 +253,18 @@ def switch_window():
     else:               pyautogui.hotkey("alt", "tab")
 
 def show_desktop():
-    if _OS == "Darwin":   pyautogui.hotkey("fn", "f11")
+    if _OS == "Darwin":
+        # pyautogui's "fn" modifier is unreliable on macOS and can leak a plain
+        # keypress into Finder/Desktop. Use Mission Control's Show Desktop
+        # shortcut via System Events instead, with F11 as a fallback.
+        scripts = [
+            'tell application "System Events" to key code 99 using {command down}',
+            'tell application "System Events" to key code 103',
+        ]
+        for script in scripts:
+            result = subprocess.run(["osascript", "-e", script], capture_output=True)
+            if result.returncode == 0:
+                return
     elif _OS == "Windows": pyautogui.hotkey("win", "d")
     else:                  pyautogui.hotkey("super", "d")
 
@@ -639,10 +680,13 @@ def computer_settings(
                 f"Please confirm by calling again with confirmed=yes."
             )
 
-    if action == "volume_set":
+    # The model often sends a generic "volume"/"set_volume" with a value rather
+    # than the exact "volume_set" action — treat them as the same thing.
+    if action in ("volume_set", "set_volume", "volume"):
         try:
-            volume_set(int(value or 50))
-            return f"Volume set to {value}%."
+            level = int(value if value not in (None, "") else 50)
+            volume_set(level)
+            return f"Volume set to {level}%."
         except Exception as e:
             return f"Could not set volume: {e}"
 

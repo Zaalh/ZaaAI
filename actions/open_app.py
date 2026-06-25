@@ -79,11 +79,13 @@ def _normalize(raw: str) -> str:
 
 def _launch_windows(app_name: str) -> bool:
 
-    if shutil.which(app_name) or shutil.which(app_name.split(".")[0]):
+    # Resolve to an absolute executable path and launch WITHOUT a shell, so a
+    # crafted app_name (e.g. "calc & del ...") can never be interpreted by cmd.
+    resolved = shutil.which(app_name) or shutil.which(app_name.split(".")[0])
+    if resolved:
         try:
             subprocess.Popen(
-                app_name,
-                shell=True,
+                [resolved],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -92,9 +94,12 @@ def _launch_windows(app_name: str) -> bool:
         except Exception as e:
             print(f"[open_app] subprocess failed: {e}")
 
+    # Protocol/URI handlers (e.g. "ms-settings:"). os.startfile is the native
+    # Windows launcher and takes no shell, so there is no injection surface.
     if ":" in app_name:
         try:
-            subprocess.Popen(f"start {app_name}", shell=True)
+            import os
+            os.startfile(app_name)   # type: ignore[attr-defined]  # Windows-only
             time.sleep(1.0)
             return True
         except Exception:

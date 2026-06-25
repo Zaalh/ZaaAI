@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Virtualenv
+.venv/
+venv/
+
+# Secrets & certs
+config/api_keys.json
+config/certs/*.key
+config/certs/*.crt
+
+# Runtime artifacts
+logs/
+outputs/
+screenshot.png
+memory/*.db
+memory/*.db-shm
+memory/*.db-wal
+
+# Personal memory data (identity, health/medication notes) — keep local only
+memory/long_term.json
+
+# OS / editor
+.DS_Store
+.vscode/

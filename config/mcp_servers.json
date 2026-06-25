@@ -1,0 +1,38 @@
+{
+  "mcpServers": {
+    "fs": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/Users/zaa/Documents"]
+    },
+    "fetch": {
+      "command": "uvx",
+      "args": ["mcp-server-fetch"]
+    },
+    "wikipedia": {
+      "command": "/Users/zaa/Mark-XLVI/.venv/bin/python",
+      "args": ["/Users/zaa/Mark-XLVI/scripts/wikipedia_mcp.py"]
+    },
+    "chrome-devtools": {
+      "command": "npx",
+      "args": ["-y", "chrome-devtools-mcp@latest"]
+    },
+    "_disabled_youtube-transcript": {
+      "command": "npx",
+      "args": ["-y", "@kimtaeyoon83/mcp-server-youtube-transcript"]
+    },
+    "macos": {
+      "command": "npx",
+      "args": ["-y", "@steipete/macos-automator-mcp"]
+    }
+  },
+
+  "_comment": "Keys starting with '_' are ignored. Jarvis loads each server's tools at startup as mcp__<server>__<tool>. macOS: bare commands (npx/uvx) are resolved on an augmented PATH (Homebrew dirs), so they work even from a .app bundle.",
+
+  "_example": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "ghp_..." }
+    }
+  }
+}

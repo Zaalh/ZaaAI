@@ -558,12 +558,16 @@ def _artifact_has_content(kind: str, path: str) -> bool:
 
 def import_existing_youtube_transcripts(session_id: int | None = None) -> int:
     init_db()
-    roots = [BASE_DIR / "outputs", Path.home() / "Desktop"]
+    # (root, recurse): the workspace is scanned recursively so transcripts in
+    # outputs/transcripts/ are found; the legacy Desktop is scanned top-level
+    # only, to avoid walking the user's entire Desktop tree.
+    roots = [(BASE_DIR / "outputs", True), (Path.home() / "Desktop", False)]
     imported = 0
-    for root in roots:
+    for root, recurse in roots:
         if not root.exists():
             continue
-        for path in sorted(root.glob("youtube_transcript_*.txt")):
+        matches = root.rglob("youtube_transcript_*.txt") if recurse else root.glob("youtube_transcript_*.txt")
+        for path in sorted(matches):
             path_str = str(path)
             if _artifact_has_content("youtube_transcript", path_str):
                 continue

@@ -77,7 +77,14 @@ _SAFE_SCREENSHOT_ROOTS = (
 )
 
 def _safe_screenshot_path(requested: str | None) -> Path:
-    fallback = Path.home() / "Desktop" / "jarvis_screenshot.png"
+    # Jarvis workspace: outputs/screenshots/ (not the Desktop). Ensure it exists
+    # so every fallback return below is writable.
+    shots_dir = Path(__file__).resolve().parent.parent / "outputs" / "screenshots"
+    try:
+        shots_dir.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    fallback = shots_dir / "jarvis_screenshot.png"
     if not requested:
         return fallback
     try:

@@ -328,17 +328,14 @@ def _save_summary(content: str, video_url: str) -> str:
 def _save_transcript(content: str, video_url: str) -> str:
     ts       = datetime.now().strftime("%Y%m%d_%H%M%S")
     filename = f"youtube_transcript_{ts}.txt"
-    desktop  = Path.home() / "Desktop"
+    # Keep transcripts inside the Jarvis workspace (outputs/transcripts/), not
+    # on the user's Desktop. Fall back to the home dir only if it's unwritable.
+    out_dir = BASE_DIR / "outputs" / "transcripts"
     try:
-        desktop.mkdir(parents=True, exist_ok=True)
-        test_path = desktop / ".jarvis_write_test"
-        test_path.write_text("", encoding="utf-8")
-        test_path.unlink(missing_ok=True)
-        filepath = desktop / filename
-    except Exception:
-        out_dir = BASE_DIR / "outputs"
         out_dir.mkdir(parents=True, exist_ok=True)
         filepath = out_dir / filename
+    except Exception:
+        filepath = Path.home() / filename
 
     header = (
         f"JARVIS - YouTube Transcript\n"
@@ -511,7 +508,7 @@ def _handle_transcribe(parameters: dict, player, speak) -> str:
 
     saved_path = _save_transcript(transcript, url)
     preview = transcript[:2500].strip()
-    suffix = "\n\n[Transcript is longer; full transcript saved to Desktop.]" if len(transcript) > len(preview) else ""
+    suffix = "\n\n[Transcript is longer; full transcript saved to the Jarvis workspace.]" if len(transcript) > len(preview) else ""
     return (
         f"Transcript saved: {saved_path}\n\n"
         f"Preview:\n{preview}{suffix}"

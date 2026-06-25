@@ -1205,7 +1205,13 @@ class _BrowserSession:
     async def screenshot(self, path: str = None) -> str:
         page = await self._get_page()
         try:
-            save_path = path or str(Path.home() / "Desktop" / "jarvis_screenshot.png")
+            if path:
+                save_path = path
+            else:
+                # Jarvis workspace: outputs/screenshots/ (not the Desktop)
+                shots_dir = Path(__file__).resolve().parent.parent / "outputs" / "screenshots"
+                shots_dir.mkdir(parents=True, exist_ok=True)
+                save_path = str(shots_dir / "jarvis_screenshot.png")
             await page.screenshot(path=save_path, full_page=False)
             return f"Screenshot saved: {save_path}"
         except Exception as e:

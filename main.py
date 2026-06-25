@@ -1834,20 +1834,30 @@ class JarvisLive:
                     {"data": data, "mime_type": "audio/pcm"}
                 )
 
-        try:
-            with sd.InputStream(
-                samplerate=SEND_SAMPLE_RATE,
-                channels=CHANNELS,
-                dtype="int16",
-                blocksize=CHUNK_SIZE,
-                callback=callback,
-            ):
-                print("[JARVIS] 🎤 Mic stream open")
-                while True:
-                    await asyncio.sleep(0.1)
-        except Exception as e:
-            LOG.error(f"❌ Mic: {e}")
-            raise
+        # A transient Core Audio glitch (PortAudio -9986, e.g. Bluetooth/output
+        # device switching) used to crash the whole TaskGroup and force a full
+        # reconnect — including reloading every MCP server. Instead, retry the
+        # mic stream in place with backoff so the live session survives.
+        backoff = 0.5
+        while True:
+            try:
+                with sd.InputStream(
+                    samplerate=SEND_SAMPLE_RATE,
+                    channels=CHANNELS,
+                    dtype="int16",
+                    blocksize=CHUNK_SIZE,
+                    callback=callback,
+                ):
+                    print("[JARVIS] 🎤 Mic stream open")
+                    backoff = 0.5  # recovered — reset backoff
+                    while True:
+                        await asyncio.sleep(0.1)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                LOG.error(f"❌ Mic stream error: {e} — retrying in {backoff:.1f}s")
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 5.0)
 
     async def _receive_audio(self):
         print("[JARVIS] 👂 Recv started")

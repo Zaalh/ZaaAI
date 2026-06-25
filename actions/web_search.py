@@ -40,7 +40,7 @@ def _search_backend() -> str:
 
 
 def _searxng_url(required: bool = False) -> str:
-    default = "http://127.0.0.1:8888" if required else ""
+    default = "http://127.0.0.1:8080" if required else ""
     return _config_value("searxng_url", "SEARXNG_URL", default).rstrip("/")
 
 

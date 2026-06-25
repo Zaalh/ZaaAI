@@ -26,6 +26,7 @@ It's not just an assistant — it's an extension of your digital life.
 | 👁️ Visual Awareness | Real-time screen processing and webcam vision |
 | 🧠 Persistent Memory | Deeply remembers your projects, preferences, and personal context |
 | ⌨️ Hybrid Input | Seamlessly switch between keyboard typing and voice commands |
+| 🔌 MCP Integration | Extend Jarvis with Model Context Protocol servers (web fetch, Wikipedia, filesystem, Chrome DevTools, macOS automation) |
 
 ---
 
@@ -37,13 +38,50 @@ It's not just an assistant — it's an extension of your digital life.
 - ⚡ **Next-Gen Performance & Stability** — Comprehensive system-wide optimizations delivering faster response times and rock-solid execution on Windows, Mac, and Linux.
 - 📂 **Advanced File Handling & Hybrid Input** — Fluidly switch between voice or keyboard input, and drag-and-drop code, PDFs, or images for instant analysis and automation.
 - 🔒 **Secure Mobile File Sharing** — Wirelessly and securely share files or entire folders up to 500 MB from your phone directly to your computer with complete privacy.
+- 🔌 **MCP Server Support** — Plug in any [Model Context Protocol](https://modelcontextprotocol.io) server to instantly expand Jarvis's toolset — ships with web fetch, Wikipedia, filesystem, Chrome DevTools, and macOS automation servers.
+- 🔐 **Hardened Security & Improved macOS Control** — Tighter command execution safeguards and deeper native control on macOS for safer, more reliable automation.
+
+---
+
+## 🔌 MCP Servers
+
+Jarvis loads external tools at startup from `config/mcp_servers.json`. Each server's tools become available as `mcp__<server>__<tool>`. Bundled servers:
+
+| Server | Purpose |
+|---|---|
+| `fetch` | Fetch and read web pages on demand |
+| `wikipedia` | Search and read Wikipedia articles |
+| `fs` | Read/write files in an allowed directory |
+| `chrome-devtools` | Drive and inspect Chrome via DevTools |
+| `macos` | Native macOS automation |
+
+To add your own, drop a new entry into `config/mcp_servers.json`. Keys starting with `_` are ignored, so you can disable a server by prefixing its name.
+
+---
+
+## 🔎 Web Search
+
+Jarvis picks its search backend via `web_search_backend` in `config/api_keys.json` (or the `WEB_SEARCH_BACKEND` env var):
+
+| Backend | Description |
+|---|---|
+| `searxng` *(default)* | Private, self-hosted metasearch — no API key, full privacy |
+| `gemini` | Google Search grounding via the Gemini API |
+| `ddg` | DuckDuckGo search |
+| `auto` | Try SearXNG first, fall back automatically |
+
+For the self-hosted SearXNG backend, start the local instance (defaults to `http://127.0.0.1:8080`, override with `searxng_url` / `SEARXNG_URL`):
+
+```bash
+./scripts/start_searxng.sh
+```
 
 ---
 
 ## ⚡ Quick Start
 
 ```bash
-git clone [https://github.com/FatihMakes/Mark-XLVI.git](https://github.com/FatihMakes/Mark-XLVI.git)
+git clone https://github.com/FatihMakes/Mark-XLVI.git
 cd Mark-XLVI
 pip install -r requirements.txt
 playwright install

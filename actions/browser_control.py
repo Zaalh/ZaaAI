@@ -311,6 +311,23 @@ def _clear_stale_singleton_lock(profile_dir: str) -> None:
         print(f"[Browser] Lock cleanup skipped: {e}")
 
 
+def _screen_size() -> tuple[int, int]:
+    """Primary screen size in pixels; falls back to 1920x1080."""
+    if _OS == "Darwin":
+        try:
+            out = subprocess.run(
+                ["osascript", "-e",
+                 'tell application "Finder" to get bounds of window of desktop'],
+                capture_output=True, text=True, timeout=5,
+            ).stdout.strip()
+            parts = [int(x.strip()) for x in out.split(",") if x.strip().lstrip("-").isdigit()]
+            if len(parts) == 4 and parts[2] > 0 and parts[3] > 0:
+                return parts[2], parts[3]
+        except Exception:
+            pass
+    return 1920, 1080
+
+
 def _user_agent() -> str:
     if _OS == "Windows":
         return (
@@ -816,12 +833,17 @@ class _BrowserSession:
         # otherwise force a fallback to an empty (logged-out) profile.
         _clear_stale_singleton_lock(profile)
 
+        _sw, _sh = _screen_size()
         kwargs = {
             "headless":    False,
             "slow_mo":     0,
             "viewport":    None,
             "no_viewport": True,
             "args": [
+                # Force full-screen size at launch (reliable on macOS, where
+                # --start-maximized is often ignored). CDP maximize is a backup.
+                "--window-position=0,0",
+                f"--window-size={_sw},{_sh}",
                 "--start-maximized",
                 "--disable-blink-features=AutomationControlled",
                 "--no-first-run",

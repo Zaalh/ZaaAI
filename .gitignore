@@ -13,6 +13,9 @@ config/api_keys.json
 config/certs/*.key
 config/certs/*.crt
 
+# Local SearXNG instance (venv, source, settings, logs)
+.local/
+
 # Runtime artifacts
 logs/
 outputs/

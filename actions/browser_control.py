@@ -877,6 +877,13 @@ class _BrowserSession:
             "slow_mo":     0,
             "viewport":    None,
             "no_viewport": True,
+            # Keep Chrome's sandbox on so it doesn't show the "--no-sandbox …
+            # stability and security will suffer" warning bar.
+            "chromium_sandbox": True,
+            # Playwright still injects --no-sandbox/--enable-automation as default
+            # args; ignoring them removes both warning bars (chromium_sandbox
+            # alone does NOT drop --no-sandbox here).
+            "ignore_default_args": ["--enable-automation", "--no-sandbox"],
             "args": [
                 # Window sizing is finalized after launch via AppleScript "zoom"
                 # (screen/Retina-scaling independent). --start-maximized is just
@@ -887,6 +894,7 @@ class _BrowserSession:
                 "--disable-default-apps",
                 "--no-default-browser-check",
                 "--disable-features=Translate",
+                "--disable-infobars",
             ],
         }
 

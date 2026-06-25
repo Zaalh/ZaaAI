@@ -254,8 +254,6 @@ def _chrome_visible_action(params: dict) -> str:
 
 def _jarvis_chrome_profile_dir() -> str:
     JARVIS_CHROME_PROFILE.mkdir(parents=True, exist_ok=True)
-    # "Continue where you left off" so logins / session cookies survive restarts
-    # of the Jarvis-controlled Chrome (persistent cookies survive regardless).
     try:
         import json
         default = JARVIS_CHROME_PROFILE / "Default"
@@ -264,7 +262,10 @@ def _jarvis_chrome_profile_dir() -> str:
         prefs = {}
         if prefs_file.exists():
             prefs = json.loads(prefs_file.read_text(encoding="utf-8", errors="ignore") or "{}")
-        prefs.setdefault("session", {})["restore_on_startup"] = 1
+        # Clean start (5 = New Tab Page) rather than restoring every previous tab,
+        # which otherwise piles tabs up across restarts. Logins persist via cookies
+        # regardless. exit_type=Normal suppresses the "restore pages?" prompt.
+        prefs.setdefault("session", {})["restore_on_startup"] = 5
         prefs.setdefault("profile", {})["exit_type"] = "Normal"
         prefs_file.write_text(json.dumps(prefs), encoding="utf-8")
     except Exception as e:
@@ -293,6 +294,10 @@ def _clear_stale_singleton_lock(profile_dir: str) -> None:
             try:
                 os.kill(pid, 0)
                 alive = True
+            except ProcessLookupError:
+                alive = False
+            except PermissionError:
+                alive = True  # process exists (owned by another user)
             except OSError:
                 alive = False
         if alive:
@@ -736,10 +741,17 @@ class _BrowserSession:
                 try:
                     cdp = await self._context.new_cdp_session(self._page)
                     info = await cdp.send("Browser.getWindowForTarget")
+                    wid = info["windowId"]
+                    # A saved window size can race the maximize; reset to normal
+                    # first, then maximize, so the final state always wins.
+                    try:
+                        await cdp.send("Browser.setWindowBounds", {
+                            "windowId": wid, "bounds": {"windowState": "normal"}})
+                    except Exception:
+                        pass
+                    await asyncio.sleep(0.2)
                     await cdp.send("Browser.setWindowBounds", {
-                        "windowId": info["windowId"],
-                        "bounds": {"windowState": "maximized"},
-                    })
+                        "windowId": wid, "bounds": {"windowState": "maximized"}})
                 except Exception:
                     pass
 

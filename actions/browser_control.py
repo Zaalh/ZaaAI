@@ -1264,8 +1264,9 @@ def browser_control(
 
     if action == "switch":
         target = browser or params.get("target", "").lower().strip()
-        # Safety net: "switch" with a tab index/match means switch TAB, not browser.
-        if not target and (params.get("index") is not None or params.get("match")):
+        # Safety net: index/match are tab concepts — "switch" with either means
+        # switch TAB, not browser (even when a browser param is also supplied).
+        if params.get("index") is not None or params.get("match"):
             sess = _registry.get(browser)
             result = sess.run(sess.switch_tab(params.get("index"), params.get("match")))
         elif _OS == "Darwin" and _browser_key(target) in ("chrome", "jarvis_chrome"):

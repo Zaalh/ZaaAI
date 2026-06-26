@@ -1,5 +1,6 @@
 import asyncio
 import re
+import socket
 import threading
 import json
 import sys
@@ -51,6 +52,29 @@ from actions.game_updater      import game_updater
 from actions.cgm_reader        import cgm_reader
 from core.mcp_client           import MCPManager
 from core.llm_client           import call_llm
+
+
+def _prefer_ipv4_dns():
+    """Make getaddrinfo return IPv4 addresses first.
+
+    google-genai's Live API connects over a websocket whose client tries
+    resolved addresses sequentially with a fixed open-timeout. On networks
+    where IPv6 is advertised but not actually routable, the IPv6 addresses
+    (returned first by default) each hang until timeout, so the handshake
+    never completes and JARVIS gets stuck in a reconnect loop even though
+    IPv4 works fine. Reordering IPv4 first (without dropping IPv6) lets it
+    connect immediately while still falling back to IPv6 if IPv4 fails.
+    """
+    _orig_getaddrinfo = socket.getaddrinfo
+
+    def getaddrinfo(*args, **kwargs):
+        results = _orig_getaddrinfo(*args, **kwargs)
+        return sorted(results, key=lambda r: 0 if r[0] == socket.AF_INET else 1)
+
+    socket.getaddrinfo = getaddrinfo
+
+
+_prefer_ipv4_dns()
 
 
 def get_base_dir():

@@ -1,5 +1,5 @@
 """
-MCP (Model Context Protocol) client for Mark XLVI.
+MCP (Model Context Protocol) client for ZaaAI.
 
 Loads external MCP servers from  config/mcp_servers.json , lists their tools,
 converts the tool schemas to Gemini Live `function_declarations`, and routes

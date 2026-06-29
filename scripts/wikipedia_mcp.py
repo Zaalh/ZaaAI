@@ -17,7 +17,7 @@ import requests
 from mcp.server.fastmcp import FastMCP
 
 
-APP_NAME = "Mark-XLVI-Jarvis-Wikipedia-MCP/1.0"
+APP_NAME = "ZaaAI-Jarvis-Wikipedia-MCP/1.0"
 DEFAULT_LANGUAGE = "nl"
 MAX_LIMIT = 10
 MAX_ARTICLE_CHARS = 50000

@@ -5,14 +5,14 @@
 Open Terminal and run:
 
 ```bash
-cd /Users/zaa/Mark-XLVI
+cd /Users/zaa/ZaaAI
 .venv/bin/python main.py
 ```
 
 Fallback if the virtualenv command is not available:
 
 ```bash
-cd /Users/zaa/Mark-XLVI
+cd /Users/zaa/ZaaAI
 uv run python main.py
 ```
 
@@ -79,13 +79,13 @@ Access denied - path outside allowed directories: /Users/zaa/Desktop/...
 Examples:
 
 ```text
-onthoud dat mijn testproject mark memory heet
-wat weet je nog over mark memory
+onthoud dat mijn testproject zaaai memory heet
+wat weet je nog over zaaai memory
 toon laatste 5 artefacten
 toon alle user_notes
 toon bron artifact#7
 vergeet artifact#7
-vergeet alles over mark memory
+vergeet alles over zaaai memory
 ```
 
 `vergeet alles over X` is safe preview only. It does not delete automatically; it lists exact source ids that can be deleted with `vergeet artifact#7`, `vergeet message#12`, or `vergeet tool_call#3`.
@@ -95,7 +95,7 @@ vergeet alles over mark memory
 Run memory tests:
 
 ```bash
-cd /Users/zaa/Mark-XLVI
+cd /Users/zaa/ZaaAI
 uv run --no-sync pytest tests/test_memory_store.py tests/test_memory_commands.py
 ```
 
@@ -104,4 +104,3 @@ Current expected result:
 ```text
 7 passed
 ```
-

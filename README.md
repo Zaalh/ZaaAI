@@ -1,5 +1,5 @@
-# 🤖 MARK XLVI (46)
-### The Ultimate Cross-Platform Personal AI Assistant — By FatihMakes
+# ZaaAI
+### Cross-Platform Personal AI Assistant
 
 > 📺 **[Watch the full setup video on YouTube](https://www.youtube.com/watch?v=BhOsnGC_sAA)**
 
@@ -9,7 +9,7 @@ A real-time voice AI that can hear, see, understand, and control your computer �
 
 ## ✨ Overview
 
-MARK XLVI represents a massive milestone in the Jarvis series, evolving into a fully connected, highly persistent, and remote-accessible system. It completely bridges the gap between your mobile device, desktop OS, and human intent. Through real-time Gemini reasoning, Mark 46 allows you to control your PC from your phone, share large files securely, and maintain deep contextual conversations across sessions.
+ZaaAI is a fully connected, highly persistent, and remote-accessible personal assistant. It bridges the gap between your mobile device, desktop OS, and human intent. Through real-time Gemini reasoning, ZaaAI allows you to control your PC from your phone, share large files securely, and maintain deep contextual conversations across sessions.
 
 It's not just an assistant — it's an extension of your digital life.
 
@@ -30,7 +30,7 @@ It's not just an assistant — it's an extension of your digital life.
 
 ---
 
-## 🆕 What's New in XLVI
+## What's New in ZaaAI
 
 - 📱 **Full Remote Phone Control** — Take command of your entire desktop operating system directly from your smartphone, anywhere, anytime.
 - 🧠 **Advanced Long-Term Memory** — Upgraded memory architecture allows Jarvis to contextually remember past interactions, preferences, and complex workflows across reboots.
@@ -81,8 +81,8 @@ For the self-hosted SearXNG backend, start the local instance (defaults to `http
 ## ⚡ Quick Start
 
 ```bash
-git clone https://github.com/FatihMakes/Mark-XLVI.git
-cd Mark-XLVI
+git clone https://github.com/Zaalh/ZaaAI.git
+cd ZaaAI
 pip install -r requirements.txt
 playwright install
 python main.py
@@ -114,7 +114,7 @@ Licensed under **[Creative Commons BY-NC 4.0](https://creativecommons.org/licens
 ## 👤 Connect with the Creator
 
 Engineered by a developer building a real-world JARVIS-style assistant.
-⭐ **Star the repository to support the journey to Mark 100.**
+⭐ **Star the repository to support ZaaAI.**
 
 | Platform | Link |
 | --- | --- |

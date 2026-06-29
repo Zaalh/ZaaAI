@@ -9,8 +9,8 @@
       "args": ["mcp-server-fetch"]
     },
     "wikipedia": {
-      "command": "/Users/zaa/Mark-XLVI/.venv/bin/python",
-      "args": ["/Users/zaa/Mark-XLVI/scripts/wikipedia_mcp.py"]
+      "command": "/Users/zaa/ZaaAI/.venv/bin/python",
+      "args": ["/Users/zaa/ZaaAI/scripts/wikipedia_mcp.py"]
     },
     "chrome-devtools": {
       "command": "npx",

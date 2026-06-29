@@ -309,14 +309,15 @@ TOOL_DECLARATIONS = [
             "Multiple browsers can run simultaneously. "
             "On macOS, Chrome go_to/search/new_tab use the user's frontmost existing Chrome window by default. "
             "For the user's current Chrome window, browser_control can also handle visible actions such as "
-            "scroll, press, type, click, back, forward, reload, get_url, and screenshot without opening a separate Chrome. "
+            "scroll, press, type, click, back, forward, reload, get_url, inspect_page, and screenshot without opening a separate Chrome. "
+            "Use inspect_page before ambiguous clicks to list visible DOM links/buttons/inputs with text, hrefs, selectors, and screen centers. "
             "For complex visible element targeting, computer_control screen_click is used internally. "
             "Set current_window=false only when a Playwright-controlled non-current browser session is required."
         ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "action":      {"type": "STRING", "description": "go_to | search | click | type | scroll | fill_form | smart_click | smart_type | get_text | get_url | press | new_tab | close_tab | screenshot | back | forward | reload | switch | list_browsers | close | close_all"},
+                "action":      {"type": "STRING", "description": "go_to | search | click | type | scroll | fill_form | smart_click | smart_type | get_text | inspect_page | get_url | press | new_tab | close_tab | screenshot | back | forward | reload | switch | list_browsers | close | close_all"},
                 "browser":     {"type": "STRING", "description": "Target browser: chrome | edge | firefox | opera | operagx | brave | vivaldi | safari. Use chrome/current window by default for the user's own profile. Do not use jarvis_chrome. Omit to use the currently active browser."},
                 "url":         {"type": "STRING", "description": "URL for go_to / new_tab action"},
                 "query":       {"type": "STRING", "description": "Search query for search action"},
@@ -326,6 +327,7 @@ TOOL_DECLARATIONS = [
                 "description": {"type": "STRING", "description": "Element description for smart_click/smart_type"},
                 "direction":   {"type": "STRING", "description": "up | down for scroll"},
                 "amount":      {"type": "INTEGER", "description": "Scroll amount in pixels (default: 500)"},
+                "limit":       {"type": "INTEGER", "description": "Maximum number of visible elements to return for inspect_page (default: 80)"},
                 "key":         {"type": "STRING", "description": "Key name for press action (e.g. Enter, Escape, F5)"},
                 "path":        {"type": "STRING", "description": "Save path for screenshot"},
                 "incognito":   {"type": "BOOLEAN", "description": "Open in private/incognito mode"},

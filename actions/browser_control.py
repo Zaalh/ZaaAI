@@ -1049,6 +1049,114 @@ class _BrowserSession:
         except Exception as e:
             return f"Could not get page text: {e}"
 
+    async def inspect_page(self, limit: int = 80) -> str:
+        page = await self._get_page()
+        limit = max(1, min(int(limit or 80), 200))
+        try:
+            data = await page.evaluate(
+                """(limit) => {
+                    const isVisible = (el) => {
+                        const style = window.getComputedStyle(el);
+                        if (
+                            style.display === 'none' ||
+                            style.visibility === 'hidden' ||
+                            Number(style.opacity) === 0
+                        ) return false;
+                        const rect = el.getBoundingClientRect();
+                        return rect.width > 1 && rect.height > 1 &&
+                            rect.bottom >= 0 && rect.right >= 0 &&
+                            rect.top <= window.innerHeight &&
+                            rect.left <= window.innerWidth;
+                    };
+                    const textOf = (el) => (
+                        el.getAttribute('aria-label') ||
+                        el.getAttribute('title') ||
+                        el.getAttribute('alt') ||
+                        el.getAttribute('placeholder') ||
+                        el.innerText ||
+                        el.textContent ||
+                        ''
+                    ).replace(/\\s+/g, ' ').trim();
+                    const selectorOf = (el) => {
+                        if (el.id) return `${el.tagName.toLowerCase()}#${CSS.escape(el.id)}`;
+                        const role = el.getAttribute('role');
+                        const label = el.getAttribute('aria-label');
+                        if (role && label) {
+                            return `[role="${CSS.escape(role)}"][aria-label="${CSS.escape(label)}"]`;
+                        }
+                        const href = el.getAttribute('href');
+                        if (href && href.startsWith('/watch')) return `a[href="${CSS.escape(href)}"]`;
+                        return el.tagName.toLowerCase();
+                    };
+                    const selector = [
+                        'a[href]',
+                        'button',
+                        'input',
+                        'textarea',
+                        'select',
+                        '[role="button"]',
+                        '[role="link"]',
+                        '[role="menuitem"]',
+                        '[role="tab"]',
+                        '[role="textbox"]',
+                        '[role="searchbox"]',
+                        '[onclick]',
+                        'summary',
+                        'video'
+                    ].join(',');
+                    const seen = new Set();
+                    const items = [];
+                    for (const el of Array.from(document.querySelectorAll(selector))) {
+                        if (items.length >= limit) break;
+                        if (!isVisible(el)) continue;
+                        const rect = el.getBoundingClientRect();
+                        const key = [
+                            Math.round(rect.left),
+                            Math.round(rect.top),
+                            Math.round(rect.width),
+                            Math.round(rect.height),
+                            textOf(el).slice(0, 80),
+                            el.getAttribute('href') || ''
+                        ].join('|');
+                        if (seen.has(key)) continue;
+                        seen.add(key);
+                        const tag = el.tagName.toLowerCase();
+                        const role = el.getAttribute('role') ||
+                            (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag);
+                        items.push({
+                            role,
+                            text: textOf(el).slice(0, 160),
+                            href: el.href || el.getAttribute('href') || '',
+                            selector: selectorOf(el),
+                            x: Math.round(rect.left + rect.width / 2),
+                            y: Math.round(rect.top + rect.height / 2),
+                        });
+                    }
+                    return {
+                        title: document.title,
+                        url: location.href,
+                        items,
+                    };
+                }""",
+                limit,
+            )
+            lines = [
+                f"Page: {data.get('title') or '(untitled)'}",
+                f"URL: {data.get('url') or page.url}",
+                "Visible interactive elements:",
+            ]
+            for i, item in enumerate(data.get("items", []), 1):
+                text = item.get("text") or "(no text)"
+                href = item.get("href") or ""
+                href_part = f" href={href}" if href else ""
+                lines.append(
+                    f"{i}. {item.get('role')} text={text!r}{href_part} "
+                    f"selector={item.get('selector')} center=({item.get('x')},{item.get('y')})"
+                )
+            return "\n".join(lines)[:12_000]
+        except Exception as e:
+            return f"Could not inspect page: {e}"
+
     async def get_url(self) -> str:
         page = await self._get_page()
         return page.url
@@ -1090,19 +1198,72 @@ class _BrowserSession:
             except Exception:
                 pass
 
-        # Positional fallback: "open the top/first email", "second item", "last row".
-        # These name a position, not an element label — click the n-th list row.
+        # Positional fallback: "open the top/first result", "second button",
+        # "first video", "last row". These name a position, not an element label.
         ordinal = _parse_ordinal(description)
         if ordinal is not None:
-            row_selectors = (
+            desc_l = (description or "").lower()
+            page_url = page.url.lower()
+            selector_groups: list[tuple[str, tuple[str, ...]]] = []
+
+            if "video" in desc_l or "youtube.com" in page_url:
+                selector_groups.append(("video", (
+                    "ytd-video-renderer a#video-title",
+                    "ytd-rich-item-renderer a#video-title-link",
+                    "ytd-grid-video-renderer a#video-title",
+                    "a[href*='/watch']:has(img)",
+                    "a[href*='/watch']",
+                    "video",
+                )))
+
+            if any(word in desc_l for word in ("resultaat", "result", "zoekresultaat", "search")):
+                selector_groups.append(("result", (
+                    "[role='main'] a[href]",
+                    "main a[href]",
+                    "[data-testid='cellInnerDiv'] a[href]",
+                    "article a[href]",
+                )))
+
+            if any(word in desc_l for word in ("knop", "button")):
+                selector_groups.append(("button", (
+                    "button:visible",
+                    "[role='button']:visible",
+                    "input[type='button']:visible",
+                    "input[type='submit']:visible",
+                )))
+
+            if any(word in desc_l for word in ("link", "pagina", "page")):
+                selector_groups.append(("link", (
+                    "[role='main'] a[href]",
+                    "main a[href]",
+                    "a[href]",
+                )))
+
+            selector_groups.append(("item", (
                 "tr.zA",                          # Gmail conversation rows
                 "[role='main'] [role='row']",
                 "[role='listitem']",
                 "[role='article']",
+                "[data-testid='cellInnerDiv']",
                 "main article",
-                "main ul li a",
-            )
-            for sel in row_selectors:
+                "main li",
+                "main a[href]",
+                "article a[href]",
+                "a[href]:has(img)",
+                "button:visible",
+                "[role='button']:visible",
+                "a[href]",
+            )))
+
+            seen_selectors: set[str] = set()
+            selectors: list[tuple[str, str]] = []
+            for label, group in selector_groups:
+                for sel in group:
+                    if sel not in seen_selectors:
+                        seen_selectors.add(sel)
+                        selectors.append((label, sel))
+
+            for label, sel in selectors:
                 try:
                     loc = page.locator(sel)
                     n = await loc.count()
@@ -1111,7 +1272,7 @@ class _BrowserSession:
                     idx = ordinal if ordinal >= 0 else n + ordinal
                     if 0 <= idx < n:
                         await loc.nth(idx).click(timeout=5_000)
-                        return f"Clicked item #{idx + 1} ({sel}): '{description}'"
+                        return f"Clicked {label} #{idx + 1} ({sel}): '{description}'"
                 except Exception:
                     continue
 
@@ -1364,7 +1525,7 @@ def browser_control(
     )
     chrome_visible_actions = {
         "click", "smart_click", "type", "smart_type", "scroll", "press",
-        "back", "forward", "reload", "get_url", "screenshot",
+        "back", "forward", "reload", "get_url", "inspect_page", "screenshot",
     }
     chrome_action_without_browser = _OS == "Darwin" and browser_key is None
     chrome_action = _OS == "Darwin" and (browser_key == "chrome" or chrome_action_without_browser)
@@ -1457,6 +1618,8 @@ def browser_control(
             result = sess.run(sess.smart_type(params.get("description", ""), params.get("text", "")))
         elif action == "get_text":
             result = sess.run(sess.get_text())
+        elif action == "inspect_page":
+            result = sess.run(sess.inspect_page(int(params.get("limit", 80))))
         elif action == "get_url":
             result = sess.run(sess.get_url())
         elif action == "press":

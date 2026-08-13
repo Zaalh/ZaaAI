@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import socket
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from statistics import mean, pstdev
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 from urllib.request import Request, urlopen
 
 try:
@@ -14,8 +17,17 @@ except Exception:
     requests = None
 
 
-DEFAULT_CGM_URL = "http://192.168.178.240:1337/"
+# Draagbare defaults. Persoonlijke Tailscale- en LAN-adressen horen in de
+# genegeerde config/cgm.json of in CGM_BASE_URLS (komma-gescheiden).
+DEFAULT_CGM_URLS = (
+    "http://zaamacserver:1337/",
+    "http://zaamacserver.local:1337/",
+)
+CGM_CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "cgm.json"
+PROBE_TIMEOUT = 1.5
 MMOL_PER_MGDL = 1 / 18.0182
+
+_resolved_default_url: str | None = None
 
 
 TREND_ARROWS = {
@@ -40,11 +52,62 @@ def _log(message: str, player=None) -> None:
             pass
 
 
-def _clean_base_url(url: str | None) -> str:
-    raw = (url or DEFAULT_CGM_URL).strip()
+def _port_is_open(url: str, timeout: float) -> bool:
+    parts = urlsplit(url)
+    host = parts.hostname
+    if not host:
+        return False
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    try:
+        with socket.create_connection((host, port), timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _clean_base_url(url: str) -> str:
+    raw = url.strip()
     if not raw.startswith(("http://", "https://")):
         raw = "http://" + raw
     return raw.rstrip("/") + "/"
+
+
+def _configured_default_urls() -> list[str]:
+    """Load private endpoints without committing them to the repository."""
+    configured: list[str] = []
+    env_value = os.environ.get("CGM_BASE_URLS", "")
+    if env_value:
+        configured.extend(part for part in env_value.split(",") if part.strip())
+
+    try:
+        payload = json.loads(CGM_CONFIG_PATH.read_text(encoding="utf-8"))
+        value = payload.get("base_urls", []) if isinstance(payload, dict) else []
+        if isinstance(value, str):
+            configured.append(value)
+        elif isinstance(value, list):
+            configured.extend(item for item in value if isinstance(item, str))
+    except (OSError, ValueError):
+        pass
+
+    urls: list[str] = []
+    for raw in (*configured, *DEFAULT_CGM_URLS):
+        if not raw.strip():
+            continue
+        url = _clean_base_url(raw)
+        if url not in urls:
+            urls.append(url)
+    return urls
+
+
+def _candidate_base_urls(explicit_url: str | None) -> list[str]:
+    if explicit_url:
+        return [_clean_base_url(explicit_url)]
+
+    urls = _configured_default_urls()
+    if _resolved_default_url in urls:
+        urls.remove(_resolved_default_url)
+        urls.insert(0, _resolved_default_url)
+    return urls
 
 
 def _http_get(session: Any, url: str, timeout: float, accept: str | None = None) -> str:
@@ -383,8 +446,11 @@ def _format_history_analysis(source: str, entries: list[dict[str, Any]], hours: 
 
 
 def cgm_reader(parameters: dict, player=None, session_memory=None) -> str:
+    global _resolved_default_url
+
     params = parameters or {}
-    base_url = _clean_base_url(params.get("url") or params.get("base_url"))
+    explicit_url = params.get("url") or params.get("base_url")
+    base_urls = _candidate_base_urls(explicit_url)
     timeout = float(params.get("timeout") or 5)
     action = str(params.get("action") or "current").strip().lower()
     hours = float(params.get("hours") or 24)
@@ -398,41 +464,59 @@ def cgm_reader(parameters: dict, player=None, session_memory=None) -> str:
         ("xDrip SGV", "sgv.json"),
     ]
 
-    _log(f"Reading {base_url}", player)
     session = requests.Session() if requests is not None else None
     errors: list[str] = []
 
-    if action in {"analyze", "analysis", "patterns", "history", "trend"}:
+    for index, base_url in enumerate(base_urls):
+        _log(f"Reading {base_url}", player)
+        if not _port_is_open(base_url, min(timeout, PROBE_TIMEOUT)):
+            errors.append(f"{base_url}: poort niet bereikbaar")
+            continue
+
+        if action in {"analyze", "analysis", "patterns", "history", "trend"}:
+            try:
+                source, entries = _fetch_history(session, base_url, timeout, count)
+                if not explicit_url:
+                    _resolved_default_url = base_url
+                if index:
+                    _log(f"Fallback naar {base_url}", player)
+                return _format_history_analysis(source, entries, hours)
+            except Exception as exc:
+                errors.append(f"{base_url}: {exc}")
+                continue
+
+        for kind, path in candidates:
+            url = urljoin(base_url, path)
+            try:
+                payload = _fetch_json(session, url, timeout)
+                entry = _first_entry(payload)
+                if entry and _extract_glucose(entry)[0] is not None:
+                    if not explicit_url:
+                        _resolved_default_url = base_url
+                    if index:
+                        _log(f"Fallback naar {base_url}", player)
+                    return _format_result(url, kind, entry)
+            except Exception as exc:
+                errors.append(f"{url}: {exc}")
+
         try:
-            source, entries = _fetch_history(session, base_url, timeout, count)
-            return _format_history_analysis(source, entries, hours)
+            html = _fetch_text(session, base_url, timeout)
+            entry = _find_embedded_entry(html)
+            if entry and _extract_glucose(entry)[0] is not None:
+                if not explicit_url:
+                    _resolved_default_url = base_url
+                if index:
+                    _log(f"Fallback naar {base_url}", player)
+                return _format_result(base_url, "HTML fallback", entry)
+            errors.append(f"{base_url}: geen CGM-waarde gevonden")
         except Exception as exc:
-            return (
-                f"Ik kan de historische CGM-data niet analyseren via {base_url}. "
-                f"Laatste fout: {exc}."
-            )
+            errors.append(f"{base_url}: {exc}")
 
-    for kind, path in candidates:
-        url = urljoin(base_url, path)
-        try:
-            payload = _fetch_json(session, url, timeout)
-            entry = _first_entry(payload)
-            if entry:
-                return _format_result(url, kind, entry)
-        except Exception as exc:
-            errors.append(f"{path}: {exc}")
-
-    try:
-        html = _fetch_text(session, base_url, timeout)
-        entry = _find_embedded_entry(html)
-        if entry:
-            return _format_result(base_url, "HTML fallback", entry)
-        errors.append("root HTML: geen CGM-waarde gevonden")
-    except Exception as exc:
-        errors.append(f"root HTML: {exc}")
-
+    if not explicit_url:
+        _resolved_default_url = None
+    tried = ", ".join(base_urls)
     return (
-        f"Ik kan de CGM-server niet direct lezen via {base_url}. "
+        f"Ik kan de CGM-server niet direct lezen via: {tried}. "
         f"Laatste fout: {errors[-1] if errors else 'onbekend'}. "
         "Controleer of de CGM-pagina open/bereikbaar is op hetzelfde netwerk."
     )

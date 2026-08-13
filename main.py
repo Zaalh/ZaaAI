@@ -463,7 +463,7 @@ TOOL_DECLARATIONS = [
             "Reads the user's local CGM/glucose monitor directly over HTTP and analyzes the current glucose value, "
             "trend, delta, timestamp, endpoint type, historical patterns, time in range, highs, lows, and variability. "
             "Use this for any request about the user's glucose, blood sugar, bloedsuiker, glucosewaarde, CGM, "
-            "sensor, Libre, Nightscout, xDrip, or glucose patterns. Prefer this over screenshots or browser vision."
+            "sensor, Juggluco, Libre, Nightscout, xDrip, or glucose patterns. Prefer this over screenshots or browser vision."
         ),
         "parameters": {
             "type": "OBJECT",
@@ -474,7 +474,7 @@ TOOL_DECLARATIONS = [
                 },
                 "url": {
                     "type": "STRING",
-                    "description": "CGM base URL. Default: http://192.168.178.240:1337/"
+                    "description": "CGM base URL. Omit to auto-select the first reachable default (Tailscale, LAN, mDNS)."
                 },
                 "hours": {
                     "type": "NUMBER",

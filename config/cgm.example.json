@@ -1,0 +1,6 @@
+{
+  "base_urls": [
+    "http://your-private-hostname:1337/",
+    "http://192.168.1.100:1337/"
+  ]
+}

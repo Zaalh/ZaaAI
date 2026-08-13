@@ -76,6 +76,15 @@ For the self-hosted SearXNG backend, start the local instance (defaults to `http
 ./scripts/start_searxng.sh
 ```
 
+## 🩸 Local CGM endpoints
+
+Jarvis tries `zaamacserver` and `zaamacserver.local` by default. To use private
+LAN or Tailscale addresses, copy `config/cgm.example.json` to
+`config/cgm.json` and list the addresses in preferred order. The local file is
+ignored by Git. You can also set a comma-separated `CGM_BASE_URLS` environment
+variable. Jarvis tests each address until it receives usable CGM data and then
+reuses the successful address first.
+
 ---
 
 ## ⚡ Quick Start

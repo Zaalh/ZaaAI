@@ -2,6 +2,7 @@ sounddevice
 google-genai
 google-generativeai
 pillow
+PyQt6
 requests
 beautifulsoup4
 duckduckgo-search

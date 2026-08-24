@@ -26,7 +26,7 @@ It's not just an assistant — it's an extension of your digital life.
 | 👁️ Visual Awareness | Real-time screen processing and webcam vision |
 | 🧠 Persistent Memory | Deeply remembers your projects, preferences, and personal context |
 | ⌨️ Hybrid Input | Seamlessly switch between keyboard typing and voice commands |
-| 🔌 MCP Integration | Extend Jarvis with Model Context Protocol servers (web fetch, Wikipedia, filesystem, Chrome DevTools, macOS automation) |
+| 🔌 MCP Integration | Extend Jarvis with local stdio and remote SSE MCP servers, including Nightscout CGM |
 
 ---
 
@@ -38,7 +38,7 @@ It's not just an assistant — it's an extension of your digital life.
 - ⚡ **Next-Gen Performance & Stability** — Comprehensive system-wide optimizations delivering faster response times and rock-solid execution on Windows, Mac, and Linux.
 - 📂 **Advanced File Handling & Hybrid Input** — Fluidly switch between voice or keyboard input, and drag-and-drop code, PDFs, or images for instant analysis and automation.
 - 🔒 **Secure Mobile File Sharing** — Wirelessly and securely share files or entire folders up to 500 MB from your phone directly to your computer with complete privacy.
-- 🔌 **MCP Server Support** — Plug in any [Model Context Protocol](https://modelcontextprotocol.io) server to instantly expand Jarvis's toolset — ships with web fetch, Wikipedia, filesystem, Chrome DevTools, and macOS automation servers.
+- 🔌 **MCP Server Support** — Plug in local stdio or remote HTTP/SSE [Model Context Protocol](https://modelcontextprotocol.io) servers — configured with web fetch, Wikipedia, filesystem, Chrome DevTools, macOS automation, and Nightscout CGM.
 - 🔐 **Hardened Security & Improved macOS Control** — Tighter command execution safeguards and deeper native control on macOS for safer, more reliable automation.
 
 ---
@@ -54,8 +54,30 @@ Jarvis loads external tools at startup from `config/mcp_servers.json`. Each serv
 | `fs` | Read/write files in an allowed directory |
 | `chrome-devtools` | Drive and inspect Chrome via DevTools |
 | `macos` | Native macOS automation |
+| `nightscout` | Live CGM, glucose history, TIR, per-day statistics, treatments, and hypo-risk analysis over remote SSE |
 
 To add your own, drop a new entry into `config/mcp_servers.json`. Keys starting with `_` are ignored, so you can disable a server by prefixing its name.
+
+Local stdio servers use `command` and `args`. Remote legacy SSE servers use a
+`url` plus optional connection/read timeouts:
+
+```json
+{
+  "mcpServers": {
+    "nightscout": {
+      "url": "http://100.117.181.117:8793/sse",
+      "connect_timeout": 5,
+      "initialize_timeout": 10,
+      "read_timeout": 300
+    }
+  }
+}
+```
+
+The production Nightscout endpoint is reachable through Tailscale. Its health
+endpoint is `http://100.117.181.117:8793/health`. Jarvis isolates startup
+failures, so an unavailable remote server does not prevent the other MCP tools
+or the assistant itself from starting.
 
 ---
 
@@ -84,6 +106,11 @@ LAN or Tailscale addresses, copy `config/cgm.example.json` to
 ignored by Git. You can also set a comma-separated `CGM_BASE_URLS` environment
 variable. Jarvis tests each address until it receives usable CGM data and then
 reuses the successful address first.
+
+For advanced CGM analytics, the remote `nightscout` MCP exposes ten tools under
+the `mcp__nightscout__*` prefix. Eight are read-only. `log_treatment` and
+`log_activity` write health records and should only be called after explicit
+user intent. Set `MCP_READ_ONLY=true` on the server to block both write tools.
 
 ---
 

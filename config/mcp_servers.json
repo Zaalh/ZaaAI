@@ -2,19 +2,31 @@
   "mcpServers": {
     "fs": {
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/Users/zaa/Documents"]
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/Users/gijs/Documents"]
     },
     "fetch": {
-      "command": "uvx",
-      "args": ["mcp-server-fetch"]
+      "command": "/Users/gijs/ZaaAI/.venv/bin/mcp-server-fetch",
+      "args": []
     },
     "wikipedia": {
-      "command": "/Users/zaa/ZaaAI/.venv/bin/python",
-      "args": ["/Users/zaa/ZaaAI/scripts/wikipedia_mcp.py"]
+      "command": "/Users/gijs/ZaaAI/.venv/bin/python",
+      "args": ["/Users/gijs/ZaaAI/scripts/wikipedia_mcp.py"],
+      "env": {
+        "PYTHONWARNINGS": "ignore:Field 'lifespan' has an incomplete definition"
+      }
     },
     "chrome-devtools": {
       "command": "npx",
-      "args": ["-y", "chrome-devtools-mcp@latest"]
+      "args": [
+        "-y",
+        "chrome-devtools-mcp@latest",
+        "--no-usage-statistics",
+        "--no-performance-crux"
+      ],
+      "env": {
+        "NODE_OPTIONS": "--localstorage-file=/private/tmp/zaaai-chrome-devtools-localstorage.json",
+        "CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS": "1"
+      }
     },
     "_disabled_youtube-transcript": {
       "command": "npx",
@@ -22,7 +34,15 @@
     },
     "macos": {
       "command": "npx",
-      "args": ["-y", "@steipete/macos-automator-mcp"]
+      "args": ["-y", "@steipete/macos-automator-mcp"],
+      "stderr_log": "logs/macos_mcp.log"
+    },
+    "nightscout": {
+      "url": "http://100.117.181.117:8793/sse",
+      "connect_timeout": 5,
+      "initialize_timeout": 10,
+      "read_timeout": 300,
+      "description": "Nightscout CGM MCP op zaamacserver via SSE"
     }
   },
 

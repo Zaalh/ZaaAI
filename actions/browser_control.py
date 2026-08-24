@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import json
 import os
 import platform
 import re
@@ -131,6 +132,148 @@ end tell
         return f"Could not get current Chrome URL: {e}"
 
 
+def _chrome_current_window_list_tabs() -> str:
+    """List tabs from all of the user's normal Chrome windows."""
+    if _OS != "Darwin":
+        return "Current-window Chrome control is only available on macOS."
+    script = '''
+tell application "Google Chrome"
+    if (count of windows) = 0 then return "No open Chrome windows."
+    set rows to {}
+    repeat with wi from 1 to count of windows
+        set w to window wi
+        repeat with ti from 1 to count of tabs of w
+            set t to tab ti of w
+            set marker to ""
+            if wi is 1 and ti is (active tab index of w) then set marker to " ◀ active"
+            set end of rows to "[window " & wi & ", tab " & ti & "] " & (title of t) & " — " & (URL of t) & marker
+        end repeat
+    end repeat
+    set AppleScript's text item delimiters to linefeed
+    set output to rows as text
+    set AppleScript's text item delimiters to ""
+    return output
+end tell
+'''
+    try:
+        result = subprocess.run(
+            ["osascript", "-e", script], check=True, capture_output=True, text=True, timeout=10,
+        )
+        output = result.stdout.strip()
+        return "Open Chrome tabs:\n" + output if output else "No open Chrome tabs."
+    except Exception as exc:
+        return f"Could not list current Chrome tabs: {exc}"
+
+
+def _chrome_current_window_switch_tab(index=None, match: str | None = None) -> str:
+    """Activate a normal Chrome tab by URL/title match or 0-based index."""
+    if _OS != "Darwin":
+        return "Current-window Chrome control is only available on macOS."
+    match_value = str(match or "").strip()
+    index_value = "" if index is None else str(index).strip()
+    script = '''
+on run argv
+    set needle to item 1 of argv
+    set requestedIndex to item 2 of argv
+    tell application "Google Chrome"
+        if (count of windows) = 0 then return "JARVIS_NOT_FOUND"
+        if needle is not "" then
+            ignoring case
+                -- In the front window prefer the nearest previous matching tab.
+                -- This matches natural requests such as "the other/previous NU tab"
+                -- and deliberately excludes the currently active tab.
+                set w to front window
+                set tabCount to count of tabs of w
+                set activeIndex to active tab index of w
+                if tabCount > 1 then
+                    repeat with offsetValue from 1 to (tabCount - 1)
+                        set ti to activeIndex - offsetValue
+                        if ti < 1 then set ti to ti + tabCount
+                        set t to tab ti of w
+                        if (URL of t contains needle) or (title of t contains needle) then
+                            set active tab index of w to ti
+                            activate
+                            return "JARVIS_SWITCHED:" & (title of t) & "|" & (URL of t)
+                        end if
+                    end repeat
+                end if
+                -- Then search other Chrome windows.
+                if (count of windows) > 1 then
+                    repeat with wi from 2 to count of windows
+                        set w to window wi
+                        repeat with ti from 1 to count of tabs of w
+                            set t to tab ti of w
+                            if (URL of t contains needle) or (title of t contains needle) then
+                                set active tab index of w to ti
+                                set index of w to 1
+                                activate
+                                return "JARVIS_SWITCHED:" & (title of t) & "|" & (URL of t)
+                            end if
+                        end repeat
+                    end repeat
+                end if
+                -- If only the active tab matches, report that explicitly.
+                set activeItem to active tab of front window
+                if (URL of activeItem contains needle) or (title of activeItem contains needle) then
+                    return "JARVIS_ALREADY_ACTIVE:" & (title of activeItem) & "|" & (URL of activeItem)
+                end if
+            end ignoring
+        else if requestedIndex is not "" then
+            set w to front window
+            set tabCount to count of tabs of w
+            set zeroIndex to requestedIndex as integer
+            if zeroIndex < 0 then set zeroIndex to tabCount + zeroIndex
+            set ti to zeroIndex + 1
+            if ti >= 1 and ti <= tabCount then
+                set active tab index of w to ti
+                set t to tab ti of w
+                activate
+                return "JARVIS_SWITCHED:" & (title of t) & "|" & (URL of t)
+            end if
+        end if
+        return "JARVIS_NOT_FOUND"
+    end tell
+end run
+'''
+    try:
+        result = subprocess.run(
+            ["osascript", "-e", script, match_value, index_value],
+            check=True, capture_output=True, text=True, timeout=10,
+        )
+        output = result.stdout.strip()
+        if output.startswith("JARVIS_SWITCHED:"):
+            title_url = output.split(":", 1)[1]
+            title, _, url = title_url.partition("|")
+            return f"Switched current Chrome tab: {title} ({url})"
+        if output.startswith("JARVIS_ALREADY_ACTIVE:"):
+            title_url = output.split(":", 1)[1]
+            title, _, url = title_url.partition("|")
+            return f"Chrome tab is already active: {title} ({url})"
+        return f"No current Chrome tab matched (index={index}, match={match})."
+    except Exception as exc:
+        return f"Could not switch current Chrome tab: {exc}"
+
+
+def _chrome_current_window_close_tab() -> str:
+    if _OS != "Darwin":
+        return "Current-window Chrome control is only available on macOS."
+    script = '''
+tell application "Google Chrome"
+    if (count of windows) = 0 then return "No open Chrome tab to close."
+    close active tab of front window
+    activate
+    return "Current Chrome tab closed."
+end tell
+'''
+    try:
+        result = subprocess.run(
+            ["osascript", "-e", script], check=True, capture_output=True, text=True, timeout=10,
+        )
+        return result.stdout.strip()
+    except Exception as exc:
+        return f"Could not close current Chrome tab: {exc}"
+
+
 def _chrome_current_window_known_click(description: str) -> str | None:
     """
     Route common site navigation targets that are icon-only or unreliable for
@@ -167,6 +310,172 @@ def _chrome_current_window_known_click(description: str) -> str | None:
     return None
 
 
+def _chrome_current_window_dom_click(description: str) -> str | None:
+    """Click a visible web control by text in Chrome's active tab.
+
+    Returns None only when no matching element exists. When Chrome blocks
+    JavaScript from Apple Events, return an actionable message rather than
+    falling through to vision and clicking an unreliable guessed coordinate.
+    """
+    if _OS != "Darwin" or not (description or "").strip():
+        return None
+
+    query_json = json.dumps(description.strip(), ensure_ascii=False)
+    javascript = f"""
+(() => {{
+  const requested = {query_json};
+  const norm = value => (value || '').toString().normalize('NFD')
+    .replace(/[\\u0300-\\u036f]/g, '').replace(/\\s+/g, ' ').trim().toLowerCase();
+  const q = norm(requested);
+  const cookieIntent = /(akkoord|cookie|accept|accepteer|toestaan|allow|agree)/.test(q);
+  const aliases = cookieIntent ? [
+    q, 'akkoord', 'alles accepteren', 'accepteer alles', 'cookies accepteren',
+    'accept all', 'accept cookies', 'agree', 'i agree', 'toestaan'
+  ].map(norm) : [q];
+  const roots = [];
+  const visit = root => {{
+    if (!root || roots.includes(root)) return;
+    roots.push(root);
+    for (const el of root.querySelectorAll ? root.querySelectorAll('*') : []) {{
+      if (el.shadowRoot) visit(el.shadowRoot);
+      if (el.tagName === 'IFRAME') {{
+        try {{ visit(el.contentDocument); }} catch (_) {{}}
+      }}
+    }}
+  }};
+  visit(document);
+  const selector = 'button,[role="button"],input[type="button"],input[type="submit"],a';
+  const candidates = [];
+  for (const root of roots) {{
+    for (const el of root.querySelectorAll(selector)) {{
+      const rect = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      if (rect.width < 2 || rect.height < 2 || style.display === 'none' ||
+          style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
+      const label = norm(el.innerText || el.value || el.getAttribute('aria-label') ||
+        el.getAttribute('title') || el.textContent);
+      if (!label) continue;
+      const exact = aliases.indexOf(label);
+      const partial = aliases.findIndex(a => a && (label.includes(a) || a.includes(label)));
+      if (exact >= 0 || partial >= 0) candidates.push({{el, label, score: exact >= 0 ? exact : 100 + partial}});
+    }}
+  }}
+  candidates.sort((a, b) => a.score - b.score);
+  if (!candidates.length) return 'JARVIS_NOT_FOUND';
+  const hit = candidates[0];
+  hit.el.scrollIntoView({{block: 'center', inline: 'center'}});
+  hit.el.click();
+  return 'JARVIS_CLICKED:' + hit.label;
+}})()
+"""
+    script = (
+        'tell application "Google Chrome" to execute active tab of front window '
+        f'javascript {_applescript_string(javascript)}'
+    )
+    try:
+        result = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except Exception as exc:
+        return f"Chrome DOM click failed safely: {exc}"
+
+    output = (result.stdout or "").strip()
+    error = (result.stderr or "").strip()
+    if result.returncode != 0:
+        error_l = error.lower()
+        if "javascript" in error_l and (
+            "apple events" in error_l or "apple events" in error_l or "staat uit" in error_l
+        ):
+            return (
+                "Exact Chrome clicking is disabled. In Chrome enable: "
+                "View/Weergave → Developer/Ontwikkelaar → "
+                "Allow JavaScript from Apple Events/JavaScript vanuit Apple Events toestaan."
+            )
+        return f"Chrome DOM click failed safely: {error or 'unknown AppleScript error'}"
+    if output.startswith("JARVIS_CLICKED:"):
+        return f"Clicked web element exactly: '{output.split(':', 1)[1]}'"
+    if output == "JARVIS_NOT_FOUND":
+        return f"Exact visible web element not found: '{description}' (no click performed)."
+    return f"Chrome DOM click returned an unexpected result (no click performed): {output[:120]}"
+
+
+def _chrome_current_window_dom_inspect(limit: int = 80) -> str:
+    """List visible interactive elements in the active normal Chrome tab."""
+    if _OS != "Darwin":
+        return "Current-window Chrome inspection is only available on macOS."
+    limit = max(1, min(int(limit or 80), 200))
+    javascript = f"""
+(() => {{
+  const visible = el => {{
+    const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+    return r.width > 1 && r.height > 1 && s.display !== 'none' &&
+      s.visibility !== 'hidden' && Number(s.opacity) !== 0 &&
+      r.bottom >= 0 && r.right >= 0 && r.top <= innerHeight && r.left <= innerWidth;
+  }};
+  const roots = [];
+  const visit = root => {{
+    if (!root || roots.includes(root)) return;
+    roots.push(root);
+    for (const el of root.querySelectorAll ? root.querySelectorAll('*') : []) {{
+      if (el.shadowRoot) visit(el.shadowRoot);
+      if (el.tagName === 'IFRAME') {{ try {{ visit(el.contentDocument); }} catch (_) {{}} }}
+    }}
+  }};
+  visit(document);
+  const selector = 'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[role="menuitem"]';
+  const items = [];
+  for (const root of roots) {{
+    for (const el of root.querySelectorAll(selector)) {{
+      if (items.length >= {limit} || !visible(el)) continue;
+      const r = el.getBoundingClientRect();
+      const text = (el.innerText || el.value || el.getAttribute('aria-label') ||
+        el.getAttribute('title') || el.getAttribute('placeholder') || '').replace(/\\s+/g, ' ').trim();
+      if (!text) continue;
+      items.push({{tag: el.tagName.toLowerCase(), role: el.getAttribute('role') || '',
+        text: text.slice(0, 160), href: el.href || '',
+        x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2)}});
+    }}
+  }}
+  return JSON.stringify({{title: document.title, url: location.href, items}});
+}})()
+"""
+    script = (
+        'tell application "Google Chrome" to execute active tab of front window '
+        f'javascript {_applescript_string(javascript)}'
+    )
+    try:
+        result = subprocess.run(
+            ["osascript", "-e", script], capture_output=True, text=True, timeout=10,
+        )
+    except Exception as exc:
+        return f"Could not inspect visible Chrome page: {exc}"
+    if result.returncode != 0:
+        error = (result.stderr or "").strip()
+        if "javascript" in error.lower() and ("apple events" in error.lower() or "staat uit" in error.lower()):
+            return (
+                "Exact Chrome inspection is disabled. Enable Chrome → View/Weergave → "
+                "Developer/Ontwikkelaar → Allow JavaScript from Apple Events."
+            )
+        return f"Could not inspect visible Chrome page: {error or 'unknown AppleScript error'}"
+    try:
+        data = json.loads((result.stdout or "").strip())
+    except Exception as exc:
+        return f"Could not parse visible Chrome page inspection: {exc}"
+    lines = [f"Page: {data.get('title') or '(untitled)'}", f"URL: {data.get('url') or ''}",
+             "Visible interactive elements:"]
+    for index, item in enumerate(data.get("items") or [], 1):
+        href = f" href={item.get('href')}" if item.get("href") else ""
+        role = item.get("role") or item.get("tag") or "element"
+        lines.append(
+            f"{index}. {role} text={item.get('text')!r}{href} "
+            f"center=({item.get('x')},{item.get('y')})"
+        )
+    return "\n".join(lines)[:12_000]
+
+
 def _focus_chrome() -> None:
     if _OS == "Darwin":
         subprocess.run(
@@ -190,6 +499,18 @@ def _chrome_visible_action(params: dict) -> str:
 
         if action == "get_url":
             return _chrome_current_window_get_url()
+
+        if action == "list_tabs":
+            return _chrome_current_window_list_tabs()
+
+        if action in {"switch_tab", "switch"}:
+            return _chrome_current_window_switch_tab(
+                params.get("index"),
+                params.get("match") or params.get("description") or params.get("text"),
+            )
+
+        if action == "close_tab":
+            return _chrome_current_window_close_tab()
 
         if action == "back":
             pyautogui.hotkey("command", "left")
@@ -240,6 +561,9 @@ def _chrome_visible_action(params: dict) -> str:
                 routed = _chrome_current_window_known_click(description)
                 if routed:
                     return routed
+                dom_result = _chrome_current_window_dom_click(description)
+                if dom_result:
+                    return dom_result
                 from actions.computer_control import computer_control
                 return computer_control({
                     "action": "screen_click",
@@ -254,6 +578,9 @@ def _chrome_visible_action(params: dict) -> str:
                 "action": "screenshot",
                 "path": params.get("path"),
             })
+
+        if action == "inspect_page":
+            return _chrome_current_window_dom_inspect(params.get("limit", 80))
 
         return (
             "Use computer_control or computer_settings for this visible Chrome action."
@@ -751,13 +1078,31 @@ class _BrowserSession:
                 pass
         self._context = self._page = None
 
+    def _context_is_live(self) -> bool:
+        """Return False when Playwright still holds a closed browser context."""
+        if self._context is None:
+            return False
+        try:
+            browser = self._context.browser
+            return browser is not None and browser.is_connected()
+        except Exception:
+            return False
+
+    def _discard_closed_context(self) -> None:
+        """Forget stale handles so the next launch creates a fresh browser."""
+        self._context = None
+        self._page = None
+
     async def _launch(self):
         """
         Tarayıcıyı gerçek kullanıcı profiliyle başlatır.
         Context zaten açıksa hiçbir şey yapmaz.
         """
         if self._context is not None:
-            return
+            if self._context_is_live():
+                return
+            print(f"[Browser] Closed context detected for {self.browser_name}; restarting")
+            self._discard_closed_context()
 
         async def _adopt_first_page(maximize: bool = True) -> None:
             # Reuse the page the persistent context already opened instead of
@@ -949,8 +1294,25 @@ class _BrowserSession:
 
     async def _get_page(self) -> Page:
         await self._launch()
-        # If somehow page got closed, open a fresh one
-        if self._page is None or self._page.is_closed():
+        # A user may close the persistent browser window while this session
+        # remains cached in the registry. Recover once instead of reusing the
+        # dead BrowserContext forever.
+        try:
+            if self._page is None or self._page.is_closed():
+                self._page = await self._context.new_page()
+                await asyncio.sleep(0.2)
+        except Exception as exc:
+            message = str(exc).lower()
+            if not any(part in message for part in (
+                "target page, context or browser has been closed",
+                "target page, context or browser closed",
+                "browser has been closed",
+                "context closed",
+            )):
+                raise
+            print(f"[Browser] Stale context while opening a page; restarting: {exc}")
+            self._discard_closed_context()
+            await self._launch()
             self._page = await self._context.new_page()
             await asyncio.sleep(0.2)
         return self._page
@@ -1498,15 +1860,31 @@ def browser_control(
     browser = params.get("browser", "").lower().strip() or None
     browser_key = _browser_key(browser)
     current_window_value = params.get("current_window", params.get("use_current_window"))
-    use_current_window = _as_bool(current_window_value)
-    # On macOS always drive Jarvis's own window. The model sometimes sets
-    # current_window=true on its own, which would open the user's separate real
-    # Chrome window — ignore it so everything stays in the single Jarvis window.
-    if _OS == "Darwin":
-        use_current_window = False
-        current_window_value = None
-    # macOS default: drive Chrome through Jarvis's own logged-in profile via
-    # Playwright (reliable DOM control, real persistent logins).
+    chrome_navigation_actions = {"go_to", "search", "new_tab"}
+    chrome_visible_actions = {
+        "click", "smart_click", "type", "smart_type", "scroll", "press",
+        "back", "forward", "reload", "get_url", "inspect_page", "screenshot",
+        "switch_tab", "list_tabs", "close_tab",
+    }
+    # Opening a URL is most useful in the Chrome window the user already has in
+    # front of them. Follow-up clicks/typing without a browser parameter must
+    # stay on that same visible window instead of silently switching to Jarvis's
+    # separate Playwright profile. Callers can explicitly request
+    # current_window=false when DOM-level Playwright control is required.
+    # A model-generated current_window=false must never move an ordinary Chrome
+    # command into a second profile/window. Only the explicit internal browser
+    # name "jarvis_chrome" opts into Playwright on macOS.
+    if _OS == "Darwin" and browser_key in (None, "chrome"):
+        use_current_window = action in chrome_navigation_actions | chrome_visible_actions
+    elif current_window_value is None:
+        use_current_window = (
+            _OS == "Darwin"
+            and browser_key in (None, "chrome")
+            and action in chrome_navigation_actions | chrome_visible_actions
+        )
+    else:
+        use_current_window = _as_bool(current_window_value)
+    # Only an explicit jarvis_chrome target uses the persistent Playwright profile.
     if (
         _OS == "Darwin"
         and not use_current_window
@@ -1521,12 +1899,8 @@ def browser_control(
     chrome_navigation = (
         _OS == "Darwin"
         and (browser_key in (None, "chrome"))
-        and action in {"go_to", "search", "new_tab"}
+        and action in chrome_navigation_actions
     )
-    chrome_visible_actions = {
-        "click", "smart_click", "type", "smart_type", "scroll", "press",
-        "back", "forward", "reload", "get_url", "inspect_page", "screenshot",
-    }
     chrome_action_without_browser = _OS == "Darwin" and browser_key is None
     chrome_action = _OS == "Darwin" and (browser_key == "chrome" or chrome_action_without_browser)
     result  = "Unknown action."
@@ -1536,8 +1910,14 @@ def browser_control(
         # Safety net: index/match are tab concepts — "switch" with either means
         # switch TAB, not browser (even when a browser param is also supplied).
         if params.get("index") is not None or params.get("match"):
-            sess = _registry.get(browser)
-            result = sess.run(sess.switch_tab(params.get("index"), params.get("match")))
+            requested_browser = _browser_key(params.get("browser"))
+            if _OS == "Darwin" and requested_browser in (None, "chrome"):
+                result = _chrome_current_window_switch_tab(
+                    params.get("index"), params.get("match")
+                )
+            else:
+                sess = _registry.get(browser)
+                result = sess.run(sess.switch_tab(params.get("index"), params.get("match")))
         elif _OS == "Darwin" and _browser_key(target) in ("chrome", "jarvis_chrome"):
             result = _registry.switch("jarvis_chrome")
         else:

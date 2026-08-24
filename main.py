@@ -312,7 +312,7 @@ TOOL_DECLARATIONS = [
             "scroll, press, type, click, back, forward, reload, get_url, inspect_page, and screenshot without opening a separate Chrome. "
             "Use inspect_page before ambiguous clicks to list visible DOM links/buttons/inputs with text, hrefs, selectors, and screen centers. "
             "For complex visible element targeting, computer_control screen_click is used internally. "
-            "Set current_window=false only when a Playwright-controlled non-current browser session is required."
+            "On macOS, ordinary Chrome commands always stay in the user's visible Chrome window."
         ),
         "parameters": {
             "type": "OBJECT",
@@ -332,7 +332,7 @@ TOOL_DECLARATIONS = [
                 "path":        {"type": "STRING", "description": "Save path for screenshot"},
                 "incognito":   {"type": "BOOLEAN", "description": "Open in private/incognito mode"},
                 "clear_first": {"type": "BOOLEAN", "description": "Clear field before typing (default: true)"},
-                "current_window": {"type": "BOOLEAN", "description": "macOS Chrome only: for go_to/search/new_tab, use the user's frontmost existing Chrome window. Defaults to true for Chrome navigation; set false for a Playwright-controlled Chrome session."},
+                "current_window": {"type": "BOOLEAN", "description": "Compatibility option. On macOS ordinary Chrome commands always use the user's visible Chrome window; do not set this parameter."},
             },
             "required": ["action"]
         }

@@ -5,14 +5,14 @@
 Open Terminal and run:
 
 ```bash
-cd /Users/zaa/ZaaAI
+cd /Users/gijs/ZaaAI
 .venv/bin/python main.py
 ```
 
 Fallback if the virtualenv command is not available:
 
 ```bash
-cd /Users/zaa/ZaaAI
+cd /Users/gijs/ZaaAI
 uv run python main.py
 ```
 
@@ -92,15 +92,49 @@ vergeet alles over zaaai memory
 
 ## Tests
 
-Run memory tests:
+Run the complete test suite:
 
 ```bash
-cd /Users/zaa/ZaaAI
-uv run --no-sync pytest tests/test_memory_store.py tests/test_memory_commands.py
+cd /Users/gijs/ZaaAI
+.venv/bin/pytest -q
 ```
 
 Current expected result:
 
 ```text
-7 passed
+30 passed
 ```
+
+## MCP And Nightscout Operations
+
+At a healthy startup Jarvis currently loads 59 MCP tools from six servers:
+
+- 49 filesystem, fetch, Wikipedia, Chrome DevTools, and macOS tools
+- 10 remote Nightscout tools
+
+The Nightscout endpoints are:
+
+```text
+SSE:    http://100.117.181.117:8793/sse
+Health: http://100.117.181.117:8793/health
+```
+
+Check production health from this Mac:
+
+```bash
+curl -s http://100.117.181.117:8793/health
+ssh zaa@100.117.181.117 \
+  'docker inspect glucosecgm-nightscout-mcp --format "health={{.State.Health.Status}} running={{.State.Running}}"'
+```
+
+Restart only the remote MCP service:
+
+```bash
+ssh zaa@100.117.181.117 \
+  'cd "/Users/zaa/Documents/Glucose CGM" && docker compose -f docker-compose.nightscout.yml restart nightscout-mcp'
+```
+
+The SSE server accepts `/message?sessionId=...` and keeps a separate transport
+per session, so multiple clients can connect without displacing one another.
+Jarvis applies a ten-second initialization timeout to prevent an unhealthy
+remote server from hanging startup.

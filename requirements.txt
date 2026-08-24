@@ -21,7 +21,8 @@ fastapi
 uvicorn[standard]
 cryptography
 python-multipart
-mcp
+mcp>=1.29.0,<2
+mcp-server-fetch
 comtypes; sys_platform == "win32"
 pycaw; sys_platform == "win32"
 win10toast; sys_platform == "win32"

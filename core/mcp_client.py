@@ -35,10 +35,12 @@ import logging
 import os
 import shutil
 import sys
+import asyncio
 from contextlib import AsyncExitStack
 from pathlib import Path
 
-from mcp import ClientSession, StdioServerParameters
+from mcp import ClientSession, StdioServerParameters, types as mcp_types
+from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
 
 # Tool names are prefixed so MCP tools never collide with built-in tools and
@@ -119,6 +121,14 @@ def mcp_schema_to_gemini(schema: dict | None) -> dict:
     return out
 
 
+def tool_input_schema(tool) -> dict:
+    """Read an MCP Tool schema across old and new Python SDK releases."""
+    schema = getattr(tool, "input_schema", None)
+    if schema is None:
+        schema = getattr(tool, "inputSchema", None)
+    return schema if isinstance(schema, dict) else {}
+
+
 def _result_to_text(result) -> str:
     """Flatten an MCP call_tool result into a string for the model."""
     parts = []
@@ -154,6 +164,18 @@ class MCPManager:
             self.log.error(f"❌ MCP config invalid ({self.config_path}): {e}")
             return {}
 
+    async def _list_roots(self, _context) -> mcp_types.ListRootsResult:
+        """Advertise only the Jarvis workspace to MCP servers that support roots."""
+        workspace = self.config_path.resolve().parent.parent
+        return mcp_types.ListRootsResult(
+            roots=[
+                mcp_types.Root(
+                    uri=workspace.as_uri(),
+                    name="ZaaAI workspace",
+                )
+            ]
+        )
+
     async def start(self) -> None:
         """Connect to every configured server. Failures are isolated and logged."""
         servers = self._load_config()
@@ -176,6 +198,25 @@ class MCPManager:
         )
 
     async def _connect_one(self, name: str, spec: dict) -> None:
+        url = str(spec.get("url") or "").strip()
+        if url:
+            headers = spec.get("headers") or None
+            read, write = await self._stack.enter_async_context(
+                sse_client(
+                    url,
+                    headers=headers,
+                    timeout=float(spec.get("connect_timeout", 5)),
+                    sse_read_timeout=float(spec.get("read_timeout", 300)),
+                )
+            )
+            await self._register_session(
+                name,
+                read,
+                write,
+                initialize_timeout=float(spec.get("initialize_timeout", 10)),
+            )
+            return
+
         command = spec.get("command")
         if not command:
             self.log.error(f"❌ MCP server '{name}' has no 'command'.")
@@ -198,9 +239,31 @@ class MCPManager:
             env=env,
             cwd=spec.get("cwd"),
         )
-        read, write = await self._stack.enter_async_context(stdio_client(params))
-        session = await self._stack.enter_async_context(ClientSession(read, write))
-        await session.initialize()
+        errlog = sys.stderr
+        if spec.get("stderr_log"):
+            errlog_path = Path(spec["stderr_log"]).expanduser()
+            if not errlog_path.is_absolute():
+                errlog_path = self.config_path.resolve().parent.parent / errlog_path
+            errlog_path.parent.mkdir(parents=True, exist_ok=True)
+            errlog = errlog_path.open("a", encoding="utf-8")
+            self._stack.callback(errlog.close)
+        read, write = await self._stack.enter_async_context(
+            stdio_client(params, errlog=errlog)
+        )
+        await self._register_session(name, read, write)
+
+    async def _register_session(
+        self,
+        name: str,
+        read,
+        write,
+        initialize_timeout: float = 20,
+    ) -> None:
+        """Initialize one connected transport and register its MCP tools."""
+        session = await self._stack.enter_async_context(
+            ClientSession(read, write, list_roots_callback=self._list_roots)
+        )
+        await asyncio.wait_for(session.initialize(), timeout=initialize_timeout)
 
         tools = (await session.list_tools()).tools
         for tool in tools:
@@ -218,7 +281,7 @@ class MCPManager:
             self.declarations.append({
                 "name": prefixed,
                 "description": description,
-                "parameters": mcp_schema_to_gemini(tool.inputSchema),
+                "parameters": mcp_schema_to_gemini(tool_input_schema(tool)),
             })
             self._routes[prefixed] = (session, tool.name)
         self.log.info(f"🔌 MCP '{name}': {len(tools)} tool(s) loaded.")

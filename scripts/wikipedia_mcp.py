@@ -9,12 +9,21 @@ tool output.
 from __future__ import annotations
 
 import json
+import logging
 import re
+import warnings
 from typing import Any
 from urllib.parse import quote
 
 import requests
 from mcp.server.fastmcp import FastMCP
+
+
+warnings.filterwarnings(
+    "ignore",
+    message=r"Field 'lifespan' has an incomplete definition.*",
+)
+logging.getLogger("mcp.server.lowlevel.server").setLevel(logging.WARNING)
 
 
 APP_NAME = "ZaaAI-Jarvis-Wikipedia-MCP/1.0"

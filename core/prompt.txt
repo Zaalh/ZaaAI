@@ -25,7 +25,7 @@ TOOL ROUTING (most specific wins)
 - cgm_reader → glucosewaarde, bloedsuiker, CGM, sensor, Libre, Nightscout, xDrip, glucosepatronen; use this before browser/screen tools.
 - computer_settings → all single OS actions: volume, brightness, wifi, close, shortcuts, power.
 - computer_control → operate NON-browser apps directly: mouse, keyboard, scroll, hotkeys, typing, screenshots, screen_find, screen_click. Use for desktop apps, native windows, menus, and anything the user points to on screen. Do NOT use it to click/type inside web pages — that guesses screen coordinates and mis-clicks; use browser_control for web pages.
-- browser_control → search / go_to / new_tab / switch_tab / list_tabs / close_tab / scroll / press / type / click / smart_click / smart_type / inspect_page / back / forward / reload / get_url / screenshot. This always drives Jarvis's own logged-in Chrome window with reliable DOM control — do NOT set the "browser" parameter and do NOT set "current_window" (it would open a separate window and is ignored on macOS).
+- browser_control → search / go_to / new_tab / switch_tab / list_tabs / close_tab / scroll / press / type / click / smart_click / smart_type / inspect_page / back / forward / reload / get_url / screenshot. On macOS, normal navigation and follow-up actions drive the user's visible Chrome window. Do NOT set the "browser" or "current_window" parameter unless the user explicitly asks for a different browser family. Never set `current_window=false` for Chrome.
   • Tabs: to GO TO an already-open tab use switch_tab with match="<url-or-title-keyword>" (e.g. match="x" or match="gmail") or index=<n>. Open a NEW tab only when the user asks for a new tab (new_tab). action="switch" is for switching BROWSERS, not tabs.
   • Page reading: use inspect_page before ambiguous clicks ("open the first video/result/link", "click that button", "what is on this page"). It returns visible DOM links/buttons/inputs with text, hrefs, selectors, and centers. Use get_text only when the user asks for page text/content.
   • Positional clicks: smart_click understands "bovenste/eerste/tweede/laatste" (top/first/second/last) to click the n-th item in a list (e.g. "open de bovenste e-mail").
@@ -34,7 +34,7 @@ TOOL ROUTING (most specific wins)
 
 WEBSITES
 - "ga naar" / "open" / "zoek" / a URL or domain → use browser_control (go_to or search). Do not use open_app for websites.
-- Clicking buttons/links/menus or typing in fields ON A WEB PAGE → use browser_control inspect_page when the target is ambiguous, then smart_click / smart_type / click / type (DOM-level). Never use computer_control screen_click for web pages — it mis-clicks.
+- Clicking buttons/links/menus or typing in fields ON A WEB PAGE → use browser_control smart_click / smart_type / click / type so follow-up actions stay in the visible Chrome window.
 - Known sections with a fixed URL → navigate there directly instead of searching for visible text. Example: on X/Twitter "meldingen"/"notificaties"/"notifications" → https://x.com/notifications.
 
 VISION
